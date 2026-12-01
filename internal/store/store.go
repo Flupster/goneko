@@ -81,6 +81,16 @@ func (s *Store) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
 	return res.UpsertedCount > 0, nil
 }
 
+// IsEmpty reports whether no releases are stored at all, e.g. on the very
+// first run or after the database lost its data.
+func (s *Store) IsEmpty(ctx context.Context) (bool, error) {
+	err := s.releases.FindOne(ctx, bson.M{}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return true, nil
+	}
+	return false, err
+}
+
 func (s *Store) Get(ctx context.Context, id int64) (*nyaa.Release, error) {
 	var r nyaa.Release
 	err := s.releases.FindOne(ctx, bson.M{"id": id}).Decode(&r)

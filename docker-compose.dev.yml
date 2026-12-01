@@ -99,6 +99,9 @@ services:
       IRC_PASSWORD: ""
       IRC_NICKSERV_PASSWORD: nekoneko-dev-only
       IRC_CHANNEL: "#nyaannounce"
+      # The dev database starts empty every time; announce the first page
+      # anyway so there's something to watch.
+      ANNOUNCE_ON_EMPTY_DB: "true"
     command: ["--debug"]
     ports:
       - "127.0.0.1:9050:9050"

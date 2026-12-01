@@ -119,6 +119,11 @@ func run(log zerolog.Logger, dryRun bool, apiAddr string) error {
 	}
 	announcer := &announce.Announcer{Sender: sender, Channel: channel, Log: log.With().Str("component", "announce").Logger()}
 
+	announceOnEmptyDB := cfg.GetBool("ANNOUNCE_ON_EMPTY_DB")
+	if announceOnEmptyDB {
+		mainLog.Info().Msg("ANNOUNCE_ON_EMPTY_DB is on: with an empty database, every release on the page will be announced")
+	}
+
 	// HTTP API
 	if apiAddr != "" {
 		apiLog := log.With().Str("component", "api").Logger()
@@ -142,7 +147,8 @@ func run(log zerolog.Logger, dryRun bool, apiAddr string) error {
 	}
 
 	scrapeLog := log.With().Str("component", "scraper").Logger()
-	scrapeLoop(ctx, scrapeLog, nyaa.NewClient(scrapeLog), db, announcer)
+	s := &scraper{log: scrapeLog, db: db, ann: announcer, announceOnEmptyDB: announceOnEmptyDB}
+	s.loop(ctx, nyaa.NewClient(scrapeLog))
 
 	mainLog.Info().Msg("shutting down")
 	// Let the IRC client send QUIT and close cleanly before we exit.
@@ -154,44 +160,99 @@ func run(log zerolog.Logger, dryRun bool, apiAddr string) error {
 	return nil
 }
 
-// scrapeLoop waits scrapeInterval, scrapes, and repeats. The wait always
-// happens before each request (including the first), and errors don't
-// trigger retries, so requests are never closer than scrapeInterval apart.
-func scrapeLoop(ctx context.Context, log zerolog.Logger, client *nyaa.Client, db *store.Store, ann *announce.Announcer) {
+// releaseStore is what the scraper needs from the database (*store.Store).
+type releaseStore interface {
+	IsEmpty(ctx context.Context) (bool, error)
+	Upsert(ctx context.Context, r nyaa.Release) (isNew bool, err error)
+}
+
+// releaseAnnouncer is what the scraper needs to announce (*announce.Announcer).
+type releaseAnnouncer interface {
+	Release(r nyaa.Release) error
+}
+
+type scraper struct {
+	log zerolog.Logger
+	db  releaseStore
+	ann releaseAnnouncer
+	// announceOnEmptyDB (ANNOUNCE_ON_EMPTY_DB): announce every release even
+	// when the database is empty. Off in production, where an empty database
+	// means a first run or lost data, and announcing would flood the channel
+	// with the whole page.
+	announceOnEmptyDB bool
+}
+
+// loop waits scrapeInterval, scrapes, and repeats. The wait always happens
+// before each request (including the first), and errors don't trigger
+// retries, so requests are never closer than scrapeInterval apart.
+func (s *scraper) loop(ctx context.Context, client *nyaa.Client) {
 	for {
-		log.Debug().Dur("wait", scrapeInterval).Msg("waiting before next scrape")
+		s.log.Debug().Dur("wait", scrapeInterval).Msg("waiting before next scrape")
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(scrapeInterval):
 		}
 
-		log.Info().Msg("scraping nyaa list")
+		s.log.Info().Msg("scraping nyaa list")
 		releases, err := client.FetchList(ctx, 0)
 		if err != nil {
-			log.Error().Err(err).Msg("scrape failed")
+			s.log.Error().Err(err).Msg("scrape failed")
 			continue
 		}
-
-		newCount := 0
-		// Oldest first, so announcements come out in publish order.
-		for i := len(releases) - 1; i >= 0; i-- {
-			r := releases[i]
-			isNew, err := db.Upsert(ctx, r)
-			if err != nil {
-				log.Error().Err(err).Int64("id", r.ID).Msg("save release")
-				continue
-			}
-			if isNew {
-				newCount++
-				log.Info().Int64("id", r.ID).Str("title", r.Title).Msg("new release")
-				if err := ann.Release(r); err != nil {
-					log.Error().Err(err).Int64("id", r.ID).Msg("announce release")
-				}
-			}
-		}
-		log.Info().Int("count", len(releases)).Int("new", newCount).Msg("finished processing nyaa list")
+		s.process(ctx, releases)
 	}
+}
+
+// process stores a scraped page and announces the releases that are new.
+//
+// If the database is empty (the first run, or Mongo came back without its
+// data), every release on the page looks new. Rather than flood the channel
+// with ~75 announcements, the page is saved without announcing it, and
+// announcing carries on as normal from the next scrape. ANNOUNCE_ON_EMPTY_DB
+// turns that off (handy in development).
+func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
+	announce := true
+	empty, err := s.db.IsEmpty(ctx)
+	if err != nil {
+		s.log.Error().Err(err).Msg("couldn't check whether the database is empty, announcing as normal")
+	} else if empty && len(releases) > 0 {
+		if s.announceOnEmptyDB {
+			s.log.Warn().Int("releases", len(releases)).
+				Msg("database is empty: announcing every release on the page (ANNOUNCE_ON_EMPTY_DB=true)")
+		} else {
+			announce = false
+			s.log.Warn().Int("releases", len(releases)).
+				Msg("database is empty (first run, or it lost its data): saving this page without announcing it; set ANNOUNCE_ON_EMPTY_DB=true to announce anyway")
+		}
+	}
+
+	newCount, announced := 0, 0
+	// Oldest first, so announcements come out in publish order.
+	for i := len(releases) - 1; i >= 0; i-- {
+		r := releases[i]
+		isNew, err := s.db.Upsert(ctx, r)
+		if err != nil {
+			s.log.Error().Err(err).Int64("id", r.ID).Msg("save release")
+			continue
+		}
+		if !isNew {
+			continue
+		}
+		newCount++
+		if !announce {
+			s.log.Debug().Int64("id", r.ID).Str("title", r.Title).Msg("new release saved without announcing")
+			continue
+		}
+		s.log.Info().Int64("id", r.ID).Str("title", r.Title).Msg("new release")
+		if err := s.ann.Release(r); err != nil {
+			s.log.Error().Err(err).Int64("id", r.ID).Msg("announce release")
+			continue
+		}
+		announced++
+	}
+	s.log.Info().Int("count", len(releases)).Int("new", newCount).Int("announced", announced).
+		Msg("finished processing nyaa list")
 }
 
 // newLogger writes human-readable output to a terminal and JSON otherwise

@@ -101,3 +101,18 @@ func mustGet(t *testing.T, s *Store, id int64) *nyaa.Release {
 	require.NotNil(t, r, "release %d not found", id)
 	return r
 }
+
+func TestIsEmpty(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	empty, err := s.IsEmpty(ctx)
+	require.NoError(t, err)
+	assert.True(t, empty, "fresh collection")
+
+	_, err = s.Upsert(ctx, nyaa.Release{ID: 1})
+	require.NoError(t, err)
+	empty, err = s.IsEmpty(ctx)
+	require.NoError(t, err)
+	assert.False(t, empty, "after storing a release")
+}
