@@ -1,0 +1,291 @@
+package announce
+
+import (
+	"context"
+	"net"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/dcarbone/zadapters/zstdlog"
+	"github.com/ergochat/irc-go/ircevent"
+	"github.com/ergochat/irc-go/ircfmt"
+	"github.com/ergochat/irc-go/ircmsg"
+	"github.com/rs/zerolog"
+	"golang.org/x/time/rate"
+)
+
+const (
+	// One message per second, like the old floodProtectionDelay: 1000.
+	// ircevent has no flood protection of its own, so this is what keeps the
+	// network from kicking us when a scrape finds lots of new releases.
+	sendInterval = time.Second
+	// Outgoing messages waiting to be sent. A busy scrape is ~75 releases plus
+	// a few #subsplease lines, so this has plenty of headroom.
+	sendQueueSize = 512
+)
+
+type IRCConfig struct {
+	Host             string
+	Port             string
+	Nick             string
+	Password         string // server password (PASS)
+	NickServPassword string
+	Channel          string
+}
+
+type outgoing struct{ target, message string }
+
+// IRC is a Sender backed by a live IRC connection.
+type IRC struct {
+	cfg      IRCConfig
+	conn     *ircevent.Connection
+	log      zerolog.Logger
+	queue    chan outgoing
+	quitting atomic.Bool // set once we've sent QUIT, so the server's ERROR reply isn't logged as a failure
+
+	// Nick recovery timing; shortened in tests.
+	nickCheckInterval time.Duration // how often to check we still have our nick
+	nickMaxBackoff    time.Duration // longest wait between failed recovery attempts
+	nickStepDelay     time.Duration // pause between NickServ commands
+}
+
+func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
+	conn := &ircevent.Connection{
+		Server:        net.JoinHostPort(cfg.Host, cfg.Port),
+		Nick:          cfg.Nick,
+		User:          cfg.Nick,
+		RealName:      cfg.Nick,
+		Password:      cfg.Password,
+		KeepAlive:     4 * time.Minute,
+		Timeout:       2 * time.Minute,
+		ReconnectFreq: 15 * time.Second,
+		Log:           zstdlog.NewStdLoggerWithLevel(log, zerolog.TraceLevel),
+		// With --debug, log every line in and out (minus NICK/JOIN/PART),
+		// with the server and NickServ passwords blanked.
+		DialContext: trafficDialer(log, cfg.Password, cfg.NickServPassword),
+	}
+	i := &IRC{cfg: cfg, conn: conn, log: log, queue: make(chan outgoing, sendQueueSize),
+		nickCheckInterval: 10 * time.Second,
+		nickMaxBackoff:    5 * time.Minute,
+		nickStepDelay:     time.Second,
+	}
+
+	// ircevent updates CurrentNick before our callbacks run, so a NICK whose
+	// new value matches it is our own nick changing.
+	conn.AddCallback("NICK", func(m ircmsg.Message) {
+		if len(m.Params) > 0 && m.Params[0] == conn.CurrentNick() {
+			log.Info().Str("from", m.Nick()).Str("to", m.Params[0]).Msg("nick changed")
+		}
+	})
+	conn.AddConnectCallback(func(ircmsg.Message) {
+		log.Info().Str("nick", conn.CurrentNick()).Str("channel", cfg.Channel).Msg("irc connected, joining")
+		// Identify straight away when we got our nick, before NickServ's
+		// protection renames us to a Guest nick. (If we didn't get it, nick
+		// recovery identifies once it has it back.) Behind ZNC this is
+		// usually already done and NickServ just says so.
+		if cfg.NickServPassword != "" && conn.CurrentNick() == cfg.Nick {
+			_ = conn.Privmsg("NickServ", "IDENTIFY "+cfg.NickServPassword)
+		}
+		if err := conn.Join(cfg.Channel); err != nil {
+			log.Error().Err(err).Msg("join channel")
+		}
+	})
+	conn.AddDisconnectCallback(func(ircmsg.Message) {
+		log.Warn().Msg("irc disconnected")
+	})
+	// Surface NickServ and ChanServ replies so nick recovery and our
+	// ChanServ UP are visible in the logs.
+	conn.AddCallback("NOTICE", func(m ircmsg.Message) {
+		from := strings.ToLower(m.Nick())
+		if (from == "nickserv" || from == "chanserv") && len(m.Params) > 1 {
+			log.Info().Str("notice", ircfmt.Strip(m.Params[1])).Msg(from)
+		}
+	})
+
+	// The server answers a message it won't deliver (or a join it refuses)
+	// with an error numeric; without these, such failures would be silent.
+	// Params are: our nick, the target, the reason.
+	refused := func(msg string) func(ircmsg.Message) {
+		return func(m ircmsg.Message) {
+			var target, reason string
+			if len(m.Params) > 1 {
+				target = m.Params[1]
+			}
+			if len(m.Params) > 2 {
+				reason = m.Params[len(m.Params)-1]
+			}
+			log.Warn().Str("code", m.Command).Str("target", target).Str("reason", reason).Msg(msg)
+		}
+	}
+	for _, code := range []string{
+		"401", // ERR_NOSUCHNICK: no such nick/channel
+		"403", // ERR_NOSUCHCHANNEL
+		"404", // ERR_CANNOTSENDTOCHAN: e.g. +n and we're not in it, or +m
+		"477", // ERR_NEEDREGGEDNICK: channel needs an identified nick
+	} {
+		conn.AddCallback(code, refused("irc refused message"))
+	}
+	for _, code := range []string{
+		"471", // ERR_CHANNELISFULL
+		"473", // ERR_INVITEONLYCHAN
+		"474", // ERR_BANNEDFROMCHAN
+		"475", // ERR_BADCHANNELKEY
+	} {
+		conn.AddCallback(code, refused("irc refused join"))
+	}
+	conn.AddCallback("ERROR", func(m ircmsg.Message) {
+		if i.quitting.Load() {
+			log.Debug().Strs("params", m.Params).Msg("irc closed after quit")
+			return
+		}
+		log.Error().Strs("params", m.Params).Msg("irc error")
+	})
+	return i
+}
+
+// Say queues a message; it's sent by the rate-limited send loop.
+func (i *IRC) Say(target, message string) {
+	select {
+	case i.queue <- outgoing{target, message}:
+	default:
+		i.log.Warn().Str("target", target).Msg("irc send queue full, dropping message")
+	}
+}
+
+// Run connects and keeps the connection alive until ctx is cancelled.
+// ircevent reconnects on its own once the first connection succeeds.
+func (i *IRC) Run(ctx context.Context) {
+	for {
+		i.log.Info().Str("server", i.conn.Server).Msg("connecting to irc")
+		err := i.conn.Connect()
+		if err == nil {
+			break
+		}
+		i.log.Error().Err(err).Msg("irc connect failed, retrying")
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(i.conn.ReconnectFreq):
+		}
+	}
+
+	go func() {
+		<-ctx.Done()
+		i.quitting.Store(true)
+		i.conn.Quit()
+	}()
+	go i.sendLoop(ctx)
+	go i.recoverNickLoop(ctx)
+
+	i.conn.Loop()
+}
+
+func (i *IRC) sendLoop(ctx context.Context) {
+	limiter := rate.NewLimiter(rate.Every(sendInterval), 1)
+	for {
+		var msg outgoing
+		select {
+		case <-ctx.Done():
+			return
+		case msg = <-i.queue:
+		}
+		if err := limiter.Wait(ctx); err != nil {
+			return
+		}
+		if !i.conn.Connected() {
+			i.log.Warn().Str("target", msg.target).Msg("irc not connected, dropping message")
+			continue
+		}
+		if err := i.conn.Privmsg(msg.target, msg.message); err != nil {
+			i.log.Error().Err(err).Str("target", msg.target).Msg("send message")
+		}
+	}
+}
+
+// recoverNickLoop checks every nickCheckInterval that we still have our nick
+// and runs recoverNick when we don't. Failed attempts back off (doubling up to
+// nickMaxBackoff) so a wrong password doesn't spam NickServ forever.
+func (i *IRC) recoverNickLoop(ctx context.Context) {
+	wait := i.nickCheckInterval
+	for {
+		if !i.sleep(ctx, wait) {
+			return
+		}
+		current := i.conn.CurrentNick()
+		if !i.conn.Connected() || current == "" || current == i.cfg.Nick {
+			wait = i.nickCheckInterval
+			continue
+		}
+		i.log.Warn().Str("current", current).Str("expected", i.cfg.Nick).Msg("nick mismatch, recovering")
+
+		if !i.recoverNick(ctx) {
+			return
+		}
+		if i.conn.CurrentNick() == i.cfg.Nick {
+			i.log.Info().Str("nick", i.cfg.Nick).Msg("nick recovered")
+			// We joined the channel before we were identified, so ChanServ
+			// never gave us our access modes (e.g. auto-voice). Anope only
+			// re-checks them on IDENTIFY, and RECOVER logs us in without
+			// that, so ask ChanServ to apply them now.
+			_ = i.conn.Privmsg("ChanServ", "UP "+i.cfg.Channel)
+			wait = i.nickCheckInterval
+			continue
+		}
+		wait = min(wait*2, i.nickMaxBackoff)
+		i.log.Warn().Dur("retry_in", wait).Msg("nick recovery failed")
+	}
+}
+
+// recoverNick runs Rizon's (Anope-style) NickServ recovery, see
+// https://wiki.rizon.net/index.php?title=Services_Commands:
+//
+//	RECOVER <nick> <pw>  remove whoever is using the nick (a ghost or another
+//	                     user). Anope 2.x also logs us in and moves us onto
+//	                     the nick, which ends recovery right there.
+//	RELEASE <nick> <pw>  older services instead hold the nick after RECOVER;
+//	                     this ends the hold so we can take it
+//	NICK <nick>          take it back
+//	IDENTIFY <pw>        log in, so nick protection doesn't rename us again
+//
+// NICK must come after RELEASE, or it fails while services still hold the
+// nick. Returns false if ctx was cancelled.
+func (i *IRC) recoverNick(ctx context.Context) bool {
+	// Without a password these only work if we're already identified (e.g.
+	// ZNC's nickserv module logged us in), which is still worth a try.
+	withPw := func(cmd string) string {
+		if i.cfg.NickServPassword == "" {
+			return cmd
+		}
+		return cmd + " " + i.cfg.NickServPassword
+	}
+
+	_ = i.conn.Privmsg("NickServ", withPw("RECOVER "+i.cfg.Nick))
+	if !i.sleep(ctx, i.nickStepDelay) {
+		return false
+	}
+	if i.conn.CurrentNick() == i.cfg.Nick {
+		return true
+	}
+
+	_ = i.conn.Privmsg("NickServ", withPw("RELEASE "+i.cfg.Nick))
+	if !i.sleep(ctx, i.nickStepDelay) {
+		return false
+	}
+	i.conn.SetNick(i.cfg.Nick)
+	if i.cfg.NickServPassword != "" {
+		_ = i.conn.Privmsg("NickServ", "IDENTIFY "+i.cfg.NickServPassword)
+	}
+	// Let the server answer the NICK before the caller checks the result.
+	return i.sleep(ctx, i.nickStepDelay)
+}
+
+// sleep waits d, returning false if ctx was cancelled first.
+func (i *IRC) sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}

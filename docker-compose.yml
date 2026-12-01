@@ -1,0 +1,39 @@
+# Production: the bot and its database.
+#
+#   docker compose up -d --build
+#
+# Everything is configured from .env (see .env.example). IRC_HOST there must
+# be reachable from inside the container, i.e. your ZNC host, not 127.0.0.1.
+# For development and tests (Mongo + a local Rizon-like IRC network) use
+# docker-compose.test.yml instead.
+
+name: goneko
+
+services:
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-neko}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-neko}
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo-data:/data/db
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    env_file: .env
+    environment:
+      # Inside the compose network the database is at "mongo", not localhost.
+      MONGO_CONNECT: mongodb://${MONGO_USER:-neko}:${MONGO_PASSWORD:-neko}@mongo:27017/neko?authSource=admin
+    # Pass flags here, e.g. ["--dry-run"] or ["--debug"].
+    command: []
+    ports:
+      - "127.0.0.1:9050:9050"
+
+volumes:
+  mongo-data:

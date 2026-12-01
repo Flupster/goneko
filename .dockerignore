@@ -1,0 +1,8 @@
+# Keep secrets and local builds out of the build context.
+.env
+goneko
+.git/
+.vscode/
+.idea/
+# Local dev IRC network, not part of the app image.
+dev/

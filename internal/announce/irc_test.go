@@ -1,0 +1,464 @@
+package announce
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type line struct {
+	text string
+	at   time.Time
+	err  error // set (with no text) if reading from the client failed
+}
+
+type fakeServerOpts struct {
+	// reserveNick makes the server refuse this nick at registration (like
+	// services refusing a registered nick to a client that isn't identified). Later
+	// NICK changes to it are accepted.
+	reserveNick string
+	// refuseNickAlways also refuses later NICK changes to reserveNick, so
+	// recovery can never succeed.
+	refuseNickAlways bool
+	// recoverRestores makes NickServ RECOVER move the client straight onto
+	// reserveNick, like Anope 2.x does.
+	recoverRestores bool
+	// nickServNotice / chanServNotice, if set, are sent right after the welcome.
+	nickServNotice string
+	chanServNotice string
+	// refuseTarget makes the server answer PRIVMSGs to it with
+	// 404 ERR_CANNOTSENDTOCHAN instead of delivering them.
+	refuseTarget string
+}
+
+// fakeIRCServer accepts one client, completes registration, and reports every
+// line the client sends.
+func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines <-chan line) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	out := make(chan line, 100)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		send := func(s string) { _, _ = conn.Write([]byte(s + "\r\n")) }
+
+		var nick string
+		gotUser, registered := false, false
+		// Like a real server, only welcome the client once it has both sent
+		// USER and been given a nick it's allowed to use.
+		maybeWelcome := func() {
+			if gotUser && nick != "" && !registered {
+				registered = true
+				send(":fake 001 " + nick + " :welcome")
+				send(":fake 422 " + nick + " :no motd")
+				if opts.nickServNotice != "" {
+					send(":NickServ!services@services NOTICE " + nick + " :" + opts.nickServNotice)
+				}
+				if opts.chanServNotice != "" {
+					send(":ChanServ!services@services NOTICE " + nick + " :" + opts.chanServNotice)
+				}
+			}
+		}
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			text := sc.Text()
+			out <- line{text: text, at: time.Now()}
+			fields := strings.Fields(text)
+			if len(fields) == 0 {
+				continue
+			}
+			switch fields[0] {
+			case "CAP":
+				if len(fields) > 1 && fields[1] == "LS" {
+					send(":fake CAP * LS :")
+				}
+			case "PRIVMSG":
+				if opts.refuseTarget != "" && len(fields) > 1 && fields[1] == opts.refuseTarget {
+					send(":fake 404 " + nick + " " + opts.refuseTarget + " :Cannot send to channel")
+				}
+				if opts.recoverRestores && len(fields) > 2 && fields[1] == "NickServ" && fields[2] == ":RECOVER" {
+					send(":" + nick + "!u@h NICK " + opts.reserveNick)
+					nick = opts.reserveNick
+				}
+			case "NICK":
+				switch {
+				case fields[1] == opts.reserveNick && (!registered || opts.refuseNickAlways):
+					send(":fake 433 * " + fields[1] + " :Nickname is reserved by a different account")
+				case registered:
+					send(":" + nick + "!u@h NICK " + fields[1])
+					nick = fields[1]
+				default:
+					nick = fields[1]
+					maybeWelcome()
+				}
+			case "USER":
+				gotUser = true
+				maybeWelcome()
+			case "PING":
+				send(":fake PONG fake " + fields[1])
+			}
+		}
+		// Report read errors to the test instead of looking like the client
+		// went quiet. Non-blocking so we never hang after the test finishes.
+		if err := sc.Err(); err != nil {
+			select {
+			case out <- line{err: err, at: time.Now()}:
+			default:
+			}
+		}
+	}()
+
+	host, port, err = net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	return host, port, out
+}
+
+// collect reads lines until done returns true or the context expires.
+func collect(t *testing.T, ctx context.Context, lines <-chan line, done func([]line) bool) []line {
+	t.Helper()
+	var got []line
+	for !done(got) {
+		select {
+		case l := <-lines:
+			require.NoError(t, l.err, "fake server failed reading from client")
+			got = append(got, l)
+		case <-ctx.Done():
+			var texts []string
+			for _, l := range got {
+				texts = append(texts, l.text)
+			}
+			t.Fatalf("timed out; client sent:\n%s", strings.Join(texts, "\n"))
+		}
+	}
+	return got
+}
+
+func TestIRC_JoinsAndRateLimitsMessages(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Password: "pass", Channel: "#nyaannounce"}, zerolog.Nop())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Queue a burst before we're even connected, like a big scrape would.
+	for _, m := range []string{"one", "two", "three"} {
+		irc.Say("#nyaannounce", m)
+	}
+
+	var (
+		msgs             []line
+		sawPass, sawJoin bool
+	)
+	collect(t, ctx, lines, func(ls []line) bool {
+		if len(ls) == 0 {
+			return false
+		}
+		switch l := ls[len(ls)-1]; {
+		case l.text == "PASS pass":
+			sawPass = true
+		case l.text == "JOIN #nyaannounce":
+			sawJoin = true
+		case strings.HasPrefix(l.text, "PRIVMSG "):
+			msgs = append(msgs, l)
+		}
+		return len(msgs) == 3
+	})
+
+	assert.True(t, sawPass, "server password should be sent")
+	assert.True(t, sawJoin, "should join the channel on connect")
+	assert.Equal(t, "PRIVMSG #nyaannounce one", msgs[0].text)
+	assert.Equal(t, "PRIVMSG #nyaannounce two", msgs[1].text)
+	assert.Equal(t, "PRIVMSG #nyaannounce three", msgs[2].text)
+
+	// Allow a little scheduler slack below the 1s interval.
+	const minGap = sendInterval - 50*time.Millisecond
+	assert.GreaterOrEqual(t, msgs[1].at.Sub(msgs[0].at), minGap)
+	assert.GreaterOrEqual(t, msgs[2].at.Sub(msgs[1].at), minGap)
+}
+
+// recoverySteps collects the NickServ commands and the NICK change the bot
+// sends while recovering (registration-time NICKs are ignored), until n.
+func recoverySteps(t *testing.T, ctx context.Context, lines <-chan line, n int) []string {
+	t.Helper()
+	var steps []string
+	collect(t, ctx, lines, func(ls []line) bool {
+		if len(ls) == 0 {
+			return false
+		}
+		l := ls[len(ls)-1].text
+		if strings.HasPrefix(l, "PRIVMSG NickServ ") || (strings.HasPrefix(l, "NICK ") && len(steps) > 0) {
+			steps = append(steps, l)
+		}
+		return len(steps) == n
+	})
+	return steps
+}
+
+// newRecoveryIRC returns a client with recovery timings shrunk for tests.
+func newRecoveryIRC(host, port, password string) *IRC {
+	irc := NewIRC(IRCConfig{
+		Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce",
+		NickServPassword: password,
+	}, zerolog.Nop())
+	irc.nickCheckInterval = 100 * time.Millisecond
+	irc.nickStepDelay = 20 * time.Millisecond
+	irc.nickMaxBackoff = 400 * time.Millisecond
+	return irc
+}
+
+func TestIRC_RecoversNick(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{reserveNick: "NekoNeko"})
+	irc := newRecoveryIRC(host, port, "hunter2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Registration is refused for NekoNeko, so the client falls back to another
+	// nick. RECOVER doesn't hand it back here (older services hold the nick
+	// instead), so recovery should continue with the full sequence, in order.
+	assert.Equal(t, []string{
+		"PRIVMSG NickServ :RECOVER NekoNeko hunter2",
+		"PRIVMSG NickServ :RELEASE NekoNeko hunter2",
+		"NICK NekoNeko",
+		"PRIVMSG NickServ :IDENTIFY hunter2",
+	}, recoverySteps(t, ctx, lines, 4))
+
+	// Once the server confirms the NICK, the bot is back on its nick and
+	// recovery stops.
+	assert.Eventually(t, func() bool { return irc.conn.CurrentNick() == "NekoNeko" }, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestIRC_RecoversNick_NoPassword(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{reserveNick: "NekoNeko"})
+	irc := newRecoveryIRC(host, port, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Without a password the commands are sent bare (they work if ZNC already
+	// identified us), and there's nothing to IDENTIFY with.
+	assert.Equal(t, []string{
+		"PRIVMSG NickServ :RECOVER NekoNeko",
+		"PRIVMSG NickServ :RELEASE NekoNeko",
+		"NICK NekoNeko",
+	}, recoverySteps(t, ctx, lines, 3))
+
+	assert.Never(t, func() bool {
+		select {
+		case l := <-lines:
+			return strings.Contains(l.text, "IDENTIFY")
+		default:
+			return false
+		}
+	}, 300*time.Millisecond, 10*time.Millisecond, "no password means no IDENTIFY")
+}
+
+func TestIRC_RecoverStopsWhenServicesRestoreNick(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{reserveNick: "NekoNeko", recoverRestores: true})
+	irc := newRecoveryIRC(host, port, "hunter2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Anope 2.x: RECOVER alone logs us in and moves us onto the nick.
+	assert.Equal(t, []string{"PRIVMSG NickServ :RECOVER NekoNeko hunter2"}, recoverySteps(t, ctx, lines, 1))
+	assert.Eventually(t, func() bool { return irc.conn.CurrentNick() == "NekoNeko" }, 2*time.Second, 10*time.Millisecond)
+
+	// ...so the only follow-up is asking ChanServ for our channel modes
+	// (RECOVER's login doesn't trigger auto-voice): no RELEASE / NICK /
+	// IDENTIFY noise.
+	var after []string
+	deadline := time.After(500 * time.Millisecond)
+collect:
+	for {
+		select {
+		case l := <-lines:
+			after = append(after, l.text)
+		case <-deadline:
+			break collect
+		}
+	}
+	assert.Contains(t, after, "PRIVMSG ChanServ :UP #nyaannounce")
+	for _, l := range after {
+		assert.False(t, strings.HasPrefix(l, "PRIVMSG NickServ ") || strings.HasPrefix(l, "NICK "),
+			"recovery should stop once the nick is back, but sent %q", l)
+	}
+}
+
+func TestIRC_RecoverBacksOff(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{reserveNick: "NekoNeko", refuseNickAlways: true})
+	irc := newRecoveryIRC(host, port, "hunter2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Recovery never succeeds, so the waits between attempts should be
+	// 100ms (check interval) -> 200ms -> 400ms -> 400ms (capped).
+	var recovers []time.Time
+	collect(t, ctx, lines, func(ls []line) bool {
+		if len(ls) > 0 && strings.HasPrefix(ls[len(ls)-1].text, "PRIVMSG NickServ :RECOVER ") {
+			recovers = append(recovers, ls[len(ls)-1].at)
+		}
+		return len(recovers) == 4
+	})
+	gap1 := recovers[1].Sub(recovers[0])
+	gap2 := recovers[2].Sub(recovers[1])
+	gap3 := recovers[3].Sub(recovers[2])
+	t.Logf("gaps between attempts: %v %v %v", gap1, gap2, gap3)
+
+	assert.Greater(t, gap2, gap1+100*time.Millisecond, "wait should double after a failure")
+	assert.InDelta(t, gap2, gap3, float64(100*time.Millisecond), "wait should be capped at nickMaxBackoff")
+}
+
+func TestIRC_IdentifiesOnConnect(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	irc := newRecoveryIRC(host, port, "hunter2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// We got our nick, so identify right away, before NickServ's protection
+	// timer renames us.
+	assert.Equal(t, []string{"PRIVMSG NickServ :IDENTIFY hunter2"}, recoverySteps(t, ctx, lines, 1))
+}
+
+// syncBuffer is a goroutine-safe log sink for tests.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestIRC_LogsNickServNoticesWithoutFormatting(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{
+		nickServNotice: "You have regained control of \x02NekoNeko\x02 \x1fnow\x1f \x034red\x0f.",
+	})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"message":"nickserv"`) },
+		5*time.Second, 10*time.Millisecond)
+	assert.Contains(t, logs.String(), `"notice":"You have regained control of NekoNeko now red."`)
+	assert.NotContains(t, logs.String(), `\u0002`, "bold codes should be stripped")
+	assert.NotContains(t, logs.String(), `\u001f`, "underline codes should be stripped")
+}
+
+func TestIRCSay_DropsWhenQueueFull(t *testing.T) {
+	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channel: "#nyaannounce"}, zerolog.Nop())
+	for range sendQueueSize + 10 {
+		irc.Say("#nyaannounce", "hi")
+	}
+	assert.Len(t, irc.queue, sendQueueSize, "Say must never block, even with nothing draining the queue")
+}
+
+func TestIRC_LogsChanServNotices(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{chanServNotice: "Channel \x02#nyaannounce\x02 isn't registered."})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"message":"chanserv"`) },
+		5*time.Second, 10*time.Millisecond)
+	assert.Contains(t, logs.String(), `"notice":"Channel #nyaannounce isn't registered."`)
+}
+
+func TestIRC_WarnsWhenServerRefusesMessage(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{refuseTarget: "#subsplease"})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+	irc.Say("#subsplease", "[Release] something")
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "irc refused message") },
+		5*time.Second, 10*time.Millisecond)
+	assert.Contains(t, logs.String(), `"level":"warn"`)
+	assert.Contains(t, logs.String(), `"code":"404"`)
+	assert.Contains(t, logs.String(), `"target":"#subsplease"`)
+	assert.Contains(t, logs.String(), `"reason":"Cannot send to channel"`)
+}
+
+func TestIRC_DebugLogsTrafficWithoutSecrets(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{
+		Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce",
+		Password: "znc-user:znc-secret", NickServPassword: "hunter2",
+	}, zerolog.New(&logs).Level(zerolog.DebugLevel))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+	irc.Say("#nyaannounce", "hello \x02world\x02")
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), `"line":"PRIVMSG #nyaannounce :hello world"`)
+	}, 5*time.Second, 10*time.Millisecond, "outgoing message should be logged (formatting stripped)")
+	out := logs.String()
+
+	assert.Contains(t, out, `"dir":"in","line":":fake 001 NekoNeko :welcome"`, "incoming lines are logged")
+	assert.Contains(t, out, `"dir":"out","line":"PASS ***"`, "server password is masked")
+	assert.Contains(t, out, `"line":"PRIVMSG NickServ :IDENTIFY ***"`, "NickServ password is masked")
+	assert.NotContains(t, out, "hunter2")
+	assert.NotContains(t, out, "znc-secret")
+	assert.NotContains(t, out, `"line":"NICK `, "nick changes are left out")
+	assert.NotContains(t, out, `"line":"JOIN `, "joins are left out")
+}
+
+func TestIRC_NoTrafficLogAboveDebug(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"},
+		zerolog.New(&logs).Level(zerolog.InfoLevel))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	collect(t, ctx, lines, func(ls []line) bool {
+		return len(ls) > 0 && strings.HasPrefix(ls[len(ls)-1].text, "JOIN ")
+	})
+	time.Sleep(100 * time.Millisecond)
+	assert.NotContains(t, logs.String(), "irc traffic")
+}

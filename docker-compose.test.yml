@@ -1,0 +1,112 @@
+# Development and tests: the bot, Mongo, and a local Rizon-like IRC network
+# (Rizon's own ircd, plexus4, with Anope services). Every setting is
+# hard-coded here; nothing comes from .env. See dev/irc/README.md.
+#
+# Nothing is kept: Mongo and Anope store their data in memory (tmpfs), so
+# every start is a clean slate. The seed service then registers NekoNeko and
+# #nyaannounce so the bot finds what it would on Rizon.
+#
+#   docker compose -f docker-compose.test.yml up -d --build
+#
+# or, to run the full test suite first and only start the bot if it passes:
+#
+#   scripts/dev-test.sh
+#
+# Watch it with HexChat on 127.0.0.1:6667 in #nyaannounce, or run the full
+# test suite against it (see dev/irc/README.md).
+#
+# To run the bot with `go run .` instead (e.g. while changing code), start
+# everything except the app:
+#
+#   docker compose -f docker-compose.test.yml up -d --build mongo plexus anope seed
+#
+# Uses the same host ports as docker-compose.yml (27017, 9050), so run one or
+# the other on a given machine, not both.
+
+# A separate compose project, so its containers and volumes never mix with
+# the production stack in docker-compose.yml.
+name: goneko-test
+
+services:
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: neko
+      MONGO_INITDB_ROOT_PASSWORD: neko
+    ports:
+      - "127.0.0.1:27017:27017"
+    # In memory, gone when the container stops. (No volume isn't enough: the
+    # mongo image declares these as volumes, so Docker would create unnamed
+    # ones and compose would carry them over to the next container.)
+    tmpfs:
+      - /data/db
+      - /data/configdb
+
+  plexus:
+    build: dev/irc/plexus
+    image: goneko-dev-plexus
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6667:6667"
+    networks:
+      default:
+        ipv4_address: 172.30.53.10 # anope.conf's uplink host
+
+  anope:
+    build: dev/irc/anope
+    image: goneko-dev-anope
+    restart: unless-stopped
+    depends_on:
+      - plexus
+    # Registered nicks/channels, in memory: gone when the container stops.
+    tmpfs:
+      - /anope/data:uid=999,gid=999
+    networks:
+      default:
+        ipv4_address: 172.30.53.11 # ircd.conf's connect {} host
+
+  # Registers NekoNeko and #nyaannounce on the fresh Anope, then exits.
+  # (The volume is the script itself, read-only; it stores nothing.)
+  seed:
+    image: python:3.13-alpine
+    depends_on:
+      - anope
+    volumes:
+      - ./dev/irc/seed/seed.py:/seed.py:ro
+    command: ["python3", "-u", "/seed.py"]
+    restart: "no"
+
+  # The bot itself, wired to the services above. Every setting is hard-coded
+  # here (no .env), using the dev-only NickServ password the seed registers.
+  # Don't also `go run .` while this is up: both would be NekoNeko (fighting
+  # over the nick with RECOVER), both would bind :9050, and both would scrape
+  # nyaa, doubling the request rate it bans for.
+  app:
+    build: .
+    image: goneko-dev-app
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_started
+      seed:
+        condition: service_completed_successfully
+    environment:
+      MONGO_CONNECT: mongodb://neko:neko@mongo:27017/neko?authSource=admin
+      IRC_HOST: plexus
+      IRC_PORT: "6667"
+      IRC_NICK: NekoNeko
+      IRC_PASSWORD: ""
+      IRC_NICKSERV_PASSWORD: nekoneko-dev-only
+      IRC_CHANNEL: "#nyaannounce"
+    command: ["--debug"]
+    ports:
+      - "127.0.0.1:9050:9050"
+
+networks:
+  default:
+    ipam:
+      config:
+        # Fixed so plexus and anope can name each other by IP in their
+        # configs. Change it (and both configs) if it clashes on your machine.
+        - subnet: 172.30.53.0/24
