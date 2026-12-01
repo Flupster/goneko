@@ -5,7 +5,7 @@
 # Everything is configured from .env (see .env.example). IRC_HOST there must
 # be reachable from inside the container, i.e. your ZNC host, not 127.0.0.1.
 # For development and tests (Mongo + a local Rizon-like IRC network) use
-# docker-compose.test.yml instead.
+# docker-compose.dev.yml instead.
 
 name: goneko
 

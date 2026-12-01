@@ -8,7 +8,7 @@ recovery without touching Rizon.
 | `plexus` | Rizon's own IRC server, plexus4 | [gitlab.com/rizon/plexus4](https://gitlab.com/rizon/plexus4) @ `9eeef87` (2026-04-15) |
 | `anope` | Anope IRC services: NickServ, ChanServ, … | [github.com/anope/anope](https://github.com/anope/anope) 2.1.27 |
 
-They live in `docker-compose.test.yml` (with a Mongo for the bot), separate
+They live in `docker-compose.dev.yml` (with a Mongo for the bot), separate
 from the production `docker-compose.yml`. Both are built from source (the
 first build takes a few minutes).
 
@@ -17,6 +17,7 @@ first build takes a few minutes).
 ```sh
 scripts/dev-test.sh            # fresh network, all tests, then start the dev bot
 scripts/dev-test.sh --no-app   # same, but don't start the bot
+scripts/dev-test.sh --down     # stop and remove all the dev containers
 ```
 
 It stops any running dev bot, rebuilds and recreates the network (so it
@@ -33,18 +34,18 @@ and reuses it after that. Delete the file to fetch a fresh copy. Without it,
 ## Running it
 
 ```sh
-docker compose -f docker-compose.test.yml up -d --build
+docker compose -f docker-compose.dev.yml up -d --build
 ```
 
 - This also starts the bot (`app`) as `NekoNeko` with `--debug`, all
   settings hard-coded in the compose file.
 - HexChat: `127.0.0.1:6667`, no TLS, no server password.
 - To run the bot with `go run .` instead, leave the app out:
-  `docker compose -f docker-compose.test.yml up -d --build mongo plexus anope seed`
+  `docker compose -f docker-compose.dev.yml up -d --build mongo plexus anope seed`
   (with `.env` at `IRC_HOST="127.0.0.1"`, `IRC_PORT="6667"`). Never both:
   they'd fight over `NekoNeko` and double the nyaa request rate.
 - `NekoNeko`'s NickServ password here is `nekoneko-dev-only` (dev only).
-- Logs: `docker compose -f docker-compose.test.yml logs -f anope` shows every NickServ/ChanServ action.
+- Logs: `docker compose -f docker-compose.dev.yml logs -f anope` shows every NickServ/ChanServ action.
 - IRC operator: `/OPER admin admin`.
 
 Nothing is kept. Mongo and Anope store their data in memory (`tmpfs`), so
@@ -62,7 +63,7 @@ Your own HexChat nick isn't registered after a restart; register it again
 with `/msg NickServ REGISTER <password>` if you want it.
 
 To start from scratch without stopping everything, recreate the stateful
-containers: `docker compose -f docker-compose.test.yml up -d --force-recreate mongo anope seed`.
+containers: `docker compose -f docker-compose.dev.yml up -d --force-recreate mongo anope seed`.
 
 ## Testing nick recovery
 
@@ -129,9 +130,9 @@ Different, on purpose:
 ```sh
 curl -sS https://gitlab.com/rizon/plexus4/-/raw/9eeef8711dca4a3b4b6a3a6b7d01b840c6b7e4ae/doc/reference.conf -o /tmp/reference.conf
 python3 dev/irc/plexus/make-ircd-conf.py /tmp/reference.conf > dev/irc/plexus/ircd.conf
-docker compose -f docker-compose.test.yml up -d --build plexus
+docker compose -f docker-compose.dev.yml up -d --build plexus
 ```
 
 The fixed addresses (`172.30.53.10` plexus, `.11` anope) appear in
-`docker-compose.test.yml`, `make-ircd-conf.py` and `anope/anope.conf`. Change all
+`docker-compose.dev.yml`, `make-ircd-conf.py` and `anope/anope.conf`. Change all
 three if the subnet clashes with something on your machine.

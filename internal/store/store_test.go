@@ -16,7 +16,7 @@ import (
 
 // These tests need a real MongoDB. Run them with e.g.
 //
-//	docker compose -f docker-compose.test.yml up -d mongo
+//	docker compose -f docker-compose.dev.yml up -d mongo
 //	MONGO_TEST_URI="mongodb://neko:neko@localhost:27017/neko_test?authSource=admin" go test ./internal/store
 //
 // The database named in the URI is dropped afterwards, so never point this at

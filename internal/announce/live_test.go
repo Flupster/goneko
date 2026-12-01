@@ -4,7 +4,7 @@ package announce
 // (dev/irc: plexus4 + Anope) in #nyaannounce, so you can watch them from
 // HexChat. They're skipped unless IRC_TEST_ADDR is set:
 //
-//	docker compose -f docker-compose.test.yml up -d --build
+//	docker compose -f docker-compose.dev.yml up -d --build
 //	IRC_TEST_ADDR=127.0.0.1:6667 go test -count=1 -v -run Live ./internal/announce
 //
 // They use their own nicks (NekoLive, NekoTest), so they don't fight a bot

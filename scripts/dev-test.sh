@@ -4,8 +4,9 @@
 #
 #   scripts/dev-test.sh             # test, then launch the app
 #   scripts/dev-test.sh --no-app    # test only
+#   scripts/dev-test.sh --down      # stop and remove all the dev containers
 #
-# Uses docker-compose.test.yml: Mongo + plexus4 + Anope, seeded with
+# Uses docker-compose.dev.yml: Mongo + plexus4 + Anope, seeded with
 # NekoNeko and #nyaannounce. Everything starts empty on every run.
 # Don't have a `go run .` bot connected at the same time: the launched app
 # would fight it for NekoNeko and double the nyaa request rate.
@@ -14,11 +15,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 launch_app=true
+down=false
 for arg in "$@"; do
 	case "$arg" in
 	--no-app) launch_app=false ;;
+	--down) down=true ;;
 	-h | --help)
-		sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*)
@@ -28,8 +31,16 @@ for arg in "$@"; do
 	esac
 done
 
-compose=(docker compose -f docker-compose.test.yml)
+compose=(docker compose -f docker-compose.dev.yml)
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+
+if $down; then
+	step "Stopping and removing the dev containers"
+	# The dev stack keeps no data (tmpfs), so there's nothing else to clean
+	# up. The cached nyaa.si page in /tmp is kept for next time.
+	"${compose[@]}" down --remove-orphans
+	exit 0
+fi
 
 step "Stopping the dev app (if running)"
 # So it isn't scraping nyaa or holding NekoNeko while the tests run.
@@ -108,4 +119,4 @@ step "Tests passed, starting the dev app"
 "${compose[@]}" up -d --build app
 echo
 echo "The bot is up as NekoNeko in #nyaannounce on 127.0.0.1:6667."
-echo "Follow it with: docker compose -f docker-compose.test.yml logs -f app"
+echo "Follow it with: docker compose -f docker-compose.dev.yml logs -f app"

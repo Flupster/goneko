@@ -6,7 +6,7 @@
 # every start is a clean slate. The seed service then registers NekoNeko and
 # #nyaannounce so the bot finds what it would on Rizon.
 #
-#   docker compose -f docker-compose.test.yml up -d --build
+#   docker compose -f docker-compose.dev.yml up -d --build
 #
 # or, to run the full test suite first and only start the bot if it passes:
 #
@@ -18,14 +18,14 @@
 # To run the bot with `go run .` instead (e.g. while changing code), start
 # everything except the app:
 #
-#   docker compose -f docker-compose.test.yml up -d --build mongo plexus anope seed
+#   docker compose -f docker-compose.dev.yml up -d --build mongo plexus anope seed
 #
 # Uses the same host ports as docker-compose.yml (27017, 9050), so run one or
 # the other on a given machine, not both.
 
 # A separate compose project, so its containers and volumes never mix with
 # the production stack in docker-compose.yml.
-name: goneko-test
+name: goneko-dev
 
 services:
   mongo:

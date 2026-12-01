@@ -12,7 +12,7 @@ import re
 import sys
 
 SERVICES = "services.goneko.test"
-ANOPE_IP = "172.30.53.11"  # anope's fixed address in docker-compose.test.yml
+ANOPE_IP = "172.30.53.11"  # anope's fixed address in docker-compose.dev.yml
 LINK_PASSWORD = "goneko-dev-link"  # must match uplink.password in anope.conf
 
 

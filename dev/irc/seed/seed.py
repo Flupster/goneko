@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seed the throwaway dev IRC network with what the bot expects to find.
 
-docker-compose.test.yml keeps no data, so every fresh start has an empty
+docker-compose.dev.yml keeps no data, so every fresh start has an empty
 Anope. This runs once after services link, before the bot starts, and sets
 things up the way they are on Rizon:
 
