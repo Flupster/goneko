@@ -83,7 +83,9 @@ class Client:
             return False
 
         reply = self.wait(matched, f"{service} reply to {command.split()[0]}")
-        log(f"{self.nick} -> {service} {command.split()[0]}: {reply.split(' :', 1)[-1]}")
+        text = reply.split(" :", 1)[-1]
+        log(f"{self.nick} -> {service} {command.split()[0]}: {text}")
+        return text
 
     def quit(self):
         self.send("QUIT :seeded")
@@ -122,16 +124,37 @@ def wait_for_services():
 
 
 def main():
+    """Safe to run again on a network that's already seeded (e.g. a second
+    `docker compose up` while the stack is running): it checks what exists
+    and only does what's missing."""
     wait_for_services()
     log("services are up")
 
     admin = connect(ADMIN)
-    admin.service("NickServ", f"REGISTER {ADMIN_PASSWORD}", ["registered."])
+    reply = admin.service("NickServ", f"REGISTER {ADMIN_PASSWORD}", ["registered.", "is already registered!"])
+    if "already" in reply:
+        admin.service("NickServ", f"IDENTIFY {ADMIN} {ADMIN_PASSWORD}", ["Password accepted", "already identified"])
     # OperServ only answers IRC operators, so oper up with the dev plexus
     # login (the operator {} block in ../plexus/ircd.conf).
     admin.send("OPER admin admin")
     admin.wait(lambda p: p[1] == "381", "oper (381 RPL_YOUREOPER)")
 
+    if "isn't registered" in admin.service("NickServ", f"INFO {BOT}", ["isn't registered", "Information about nick"]):
+        register_bot_nick(admin)
+    else:
+        log(f"{BOT} is already registered, leaving it alone")
+
+    if "isn't registered" in admin.service("ChanServ", f"INFO {CHANNEL}", ["isn't registered", "Information"]):
+        register_channel(admin)
+    else:
+        log(f"{CHANNEL} is already registered")
+    # Adding again just replaces the entry, so this is always safe.
+    admin.service("ChanServ", f"VOP {CHANNEL} ADD {BOT}", ["added to"])
+    admin.quit()
+    log("done")
+
+
+def register_bot_nick(admin):
     # NickServ REGISTER registers the nick you're using, so we need NekoNeko
     # free. If someone has it (e.g. a `go run .` bot that was already
     # connected), rename them; a bot gets it back via RECOVER once it's
@@ -148,6 +171,8 @@ def main():
     bot.service("NickServ", f"REGISTER {BOT_PASSWORD}", ["registered."])
     bot.quit()
 
+
+def register_channel(admin):
     admin.send(f"JOIN {CHANNEL}")
     # The NAMES reply (353) after joining shows whether we're already an op:
     # the first person into an empty channel gets ops from the server.
@@ -158,9 +183,6 @@ def main():
         admin.send(f"PRIVMSG OperServ :MODE {CHANNEL} +o {ADMIN}")
         admin.wait(lambda p: p[1] == "MODE" and p[2] == CHANNEL and "+o" in p[3], "ops")
     admin.service("ChanServ", f"REGISTER {CHANNEL} NekoNeko announcements", ["registered under"])
-    admin.service("ChanServ", f"VOP {CHANNEL} ADD {BOT}", ["added to"])
-    admin.quit()
-    log("done")
 
 
 if __name__ == "__main__":
