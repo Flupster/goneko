@@ -1,0 +1,130 @@
+# goneko
+
+Go bot that watches [nyaa.si](https://nyaa.si) and announces new releases on
+IRC (Rizon `#nyaannounce`) in a format [autobrr](https://autobrr.com) can
+parse. It also stores every release in MongoDB and serves them over a small
+HTTP API.
+
+```
+[Anime - English-translated] - [Group] Show - 09 [1080p] - (1.40GiB) - https://nyaa.si/view/2192600/torrent trusted
+```
+
+## Features
+
+- **Polite scraping.** One request to the nyaa.si front page every 30
+  seconds, never faster (nyaa bans clients that request too often).
+- **autobrr-compatible announcements.** Every line is checked against
+  autobrr's own [nyaa pattern](https://github.com/autobrr/autobrr/blob/develop/internal/indexer/definitions/nyaa.yaml)
+  before it's sent, so autobrr users can filter on category, release name,
+  size and trusted/remake/batch tags.
+- **No channel floods.** If the database is ever empty (first run, or Mongo
+  lost its data), that page is stored without being announced instead of
+  posting ~75 lines at once. Announcements are limited to one per second.
+- **Keeps its nick.** If its nick is taken (a ghost after a reconnect, or
+  someone else), it gets it back through Rizon's NickServ
+  (`RECOVER`/`RELEASE`/`IDENTIFY`) and asks ChanServ for its voice again.
+- **#subsplease mirror.** Trusted SubsPlease releases also go to
+  `#subsplease`.
+- **HTTP API** with the latest releases and single-release lookups.
+- **Single static binary**, or Docker.
+
+## Running it
+
+### Docker
+
+```sh
+cp .env.example .env   # then fill it in (see Configuration)
+docker compose up -d --build
+```
+
+This starts MongoDB and the bot. `IRC_HOST` must be reachable from inside the
+container (e.g. your ZNC bouncer), not `127.0.0.1`.
+
+### Prebuilt binary
+
+```sh
+scripts/build.sh                 # Linux, macOS and Windows binaries in dist/
+./dist/goneko_linux_amd64
+```
+
+The binaries are static, but they use the system's CA certificates for
+HTTPS. On minimal images install them first, e.g. on Debian:
+`apt-get install -y ca-certificates`.
+
+Flags: `--debug` (verbose logging, including every IRC line in and out with
+passwords masked) and `--api-addr` (default `:9050`, empty to disable the
+API).
+
+## Configuration
+
+Read from environment variables or a `.env` file in the working directory
+(real environment variables win). See [`.env.example`](.env.example).
+
+| Variable | Required | Description |
+|---|---|---|
+| `MONGO_CONNECT` | yes | MongoDB connection string |
+| `IRC_HOST`, `IRC_PORT` | yes | IRC server, or your ZNC bouncer |
+| `IRC_NICK` | yes | The bot's nick |
+| `IRC_PASSWORD` | | Server password (e.g. your ZNC login, `user:pass`) |
+| `IRC_NICKSERV_PASSWORD` | | NickServ password, used to identify and recover the nick |
+| `IRC_CHANNEL` | | Announcement channel, default `#nyaannounce` |
+| `ANNOUNCE_ON_EMPTY_DB` | | `true` to announce everything even when the database is empty (default `false`) |
+| `MONGO_USER`, `MONGO_PASSWORD` | | Credentials for the Mongo container in `docker-compose.yml`; set your own |
+
+## HTTP API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/release` | The newest 100 releases, newest first |
+| `GET /api/release/{id}` | One release by its nyaa id |
+
+Errors are JSON: `{"error": "release not found"}`.
+
+## Development
+
+`docker-compose.dev.yml` runs a throwaway local IRC network that behaves like
+Rizon: Rizon's own IRC server ([plexus4](https://gitlab.com/rizon/plexus4))
+with [Anope](https://github.com/anope/anope) services, plus MongoDB and the
+bot. Nothing is kept between runs, and a seed step registers the bot's nick
+and channel on every start. Details, and how close it is to Rizon, are in
+[`dev/irc/README.md`](dev/irc/README.md).
+
+```sh
+scripts/dev-test.sh            # fresh dev network, all tests, then start the bot
+scripts/dev-test.sh --no-app   # tests only
+scripts/dev-test.sh --down     # stop and remove the dev containers
+```
+
+Watch it with any IRC client on `127.0.0.1:6667` in `#nyaannounce`.
+
+### Tests
+
+```sh
+go test ./...
+```
+
+runs the unit tests. With the dev network up, the integration tests run too:
+
+```sh
+IRC_TEST_ADDR=127.0.0.1:6667 \
+MONGO_TEST_URI="mongodb://neko:neko@localhost:27017/neko_test?authSource=admin" \
+go test -count=1 ./...
+```
+
+They connect to the local network as their own nicks, so you can watch them
+in `#nyaannounce`. A few parser tests use a real copy of the nyaa.si front
+page, which isn't committed: `scripts/dev-test.sh` downloads it once to
+`/tmp/goneko/` (without it, those tests are skipped). VS Code is set up to
+run all of this from its Testing panel (`.vscode/settings.json`).
+
+## Project layout
+
+```
+main.go                 startup, config, scrape loop
+internal/nyaa           nyaa.si scraper and HTML parser
+internal/store          MongoDB storage
+internal/announce       announcement format, IRC client, nick recovery
+internal/api            HTTP API
+dev/irc                 local Rizon-like IRC network for development
+scripts/                dev-test.sh, build.sh
+```
