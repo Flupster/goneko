@@ -1,6 +1,7 @@
 # Keep secrets and local builds out of the build context.
 .env
 goneko
+dist/
 .git/
 .vscode/
 .idea/
