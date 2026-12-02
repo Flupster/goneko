@@ -17,6 +17,11 @@ if [ ${#targets[@]} -eq 0 ]; then
 	targets=(linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64)
 fi
 
+# The nearest tag plus commits since, e.g. v1.2.0-3-gabc1234 (-dirty with
+# uncommitted changes); just the commit if there are no tags yet.
+version=$(git describe --tags --always --dirty)
+echo "version $version"
+
 rm -rf dist
 mkdir -p dist
 
@@ -26,7 +31,7 @@ for target in "${targets[@]}"; do
 	out="dist/goneko_${os}_${arch}"
 	[ "$os" = windows ] && out+=".exe"
 	echo "building $out"
-	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" -o "$out" .
+	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out" .
 done
 
 (cd dist && sha256sum goneko_* >SHA256SUMS)

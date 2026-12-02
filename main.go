@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -18,12 +19,50 @@ import (
 	"github.com/rs/zerolog"
 	flag "github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	// Built-in CA certificates, used only when the system has none (e.g. a
+	// bare debian-slim or scratch image), so HTTPS to nyaa.si always works.
+	_ "golang.org/x/crypto/x509roots/fallback"
 
 	"goneko/internal/announce"
 	"goneko/internal/api"
 	"goneko/internal/nyaa"
 	"goneko/internal/store"
 )
+
+// version is set at build time for releases (-ldflags "-X main.version=v1.2.3").
+var version = "dev"
+
+// fullVersion is the release version, or for local builds "dev" plus the
+// commit Go recorded in the binary (with "-dirty" for uncommitted changes).
+func fullVersion() string {
+	if version != "dev" {
+		return version
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return version
+	}
+	var rev string
+	dirty := false
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return version
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return version + "-" + rev
+}
 
 // scrapeInterval is the wait before the first nyaa request and between every
 // request after that. nyaa bans clients that hit it too often — don't lower it.
@@ -32,13 +71,20 @@ const scrapeInterval = 30 * time.Second
 func main() {
 	apiAddr := flag.String("api-addr", ":9050", "HTTP API listen address (empty to disable)")
 	debug := flag.Bool("debug", false, "enable debug logging")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("goneko", fullVersion())
+		return
+	}
 
 	level := zerolog.InfoLevel
 	if *debug {
 		level = zerolog.DebugLevel
 	}
 	log := newLogger(level)
+	log.Info().Str("component", "main").Str("version", fullVersion()).Msg("starting goneko")
 
 	if err := run(log, *apiAddr); err != nil {
 		log.Error().Str("component", "main").Err(err).Msg("fatal")
