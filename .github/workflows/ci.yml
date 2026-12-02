@@ -1,0 +1,83 @@
+# Checks every pull request and every push to main. Branch protection on
+# main requires all four jobs to pass, so their names matter: rename one and
+# update the protection rule too.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Not gofmt-formatted (run gofmt -w on them):"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Without IRC_TEST_ADDR / MONGO_TEST_URI the network tests skip; they
+      # run in the integration job.
+      - run: go test -race ./...
+
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # The same script as locally: builds the Rizon-like dev network
+      # (plexus4 + Anope) and Mongo, seeds it, and runs every test against
+      # it. --no-fetch: CI never downloads the nyaa.si page.
+      - run: scripts/dev-test.sh --no-app --no-fetch
+      - name: Dev network logs
+        if: failure()
+        run: docker compose -f docker-compose.dev.yml logs --no-color
+      - name: Tear down
+        if: always()
+        run: scripts/dev-test.sh --down
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # Builds both architectures like a release would, without pushing.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
