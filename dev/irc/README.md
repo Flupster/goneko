@@ -87,6 +87,9 @@ IRC_TEST_ADDR=127.0.0.1:6667 go test -count=1 -v -run Live ./internal/announce
 - `TestLive_NickRecovery`: a client grabs `NekoTest` without identifying; the
   bot connects as `NekoTest_0`, `RECOVER`s it (the thief becomes `GuestNNNN`)
   and says so in the channel.
+- `TestLive_RejoinsAfterKick`: `NekoKeep` joins `#nyaannounce` and
+  `#subsplease`, the channel founder `NekoAdmin` kicks it through ChanServ,
+  and it rejoins a couple of seconds later.
 
 They use their own nicks, so they don't disturb a bot already running as
 `NekoNeko`. Without `IRC_TEST_ADDR` they're skipped.

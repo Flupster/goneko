@@ -106,6 +106,10 @@ func (a *Announcer) nyaa(r nyaa.Release) error {
 	return nil
 }
 
+// SubsPleaseChannel gets trusted SubsPlease releases too, so the bot stays
+// in it alongside the announcement channel.
+const SubsPleaseChannel = "#subsplease"
+
 func (a *Announcer) subsPlease(r nyaa.Release) {
 	if !strings.Contains(r.Title, "[SubsPlease]") {
 		return
@@ -117,7 +121,7 @@ func (a *Announcer) subsPlease(r nyaa.Release) {
 	size := strings.Replace(HumanBytes(r.Size), "i", "", 1)
 	msg := fmt.Sprintf("[Release] %s (%s) - %s/view/%d - %s/view/%d/torrent",
 		r.Title, size, nyaa.BaseURL, r.ID, nyaa.BaseURL, r.ID)
-	a.Sender.Say("#subsplease", msg)
+	a.Sender.Say(SubsPleaseChannel, msg)
 }
 
 // HumanBytes formats a size like the old TS bytesToHumanReadable, e.g.

@@ -31,7 +31,9 @@ type IRCConfig struct {
 	Nick             string
 	Password         string // server password (PASS)
 	NickServPassword string
-	Channel          string
+	// Channels the bot stays in: joined on connect, and rejoined if it's
+	// kicked or otherwise ends up outside one.
+	Channels []string
 }
 
 type outgoing struct{ target, message string }
@@ -48,6 +50,13 @@ type IRC struct {
 	nickCheckInterval time.Duration // how often to check we still have our nick
 	nickMaxBackoff    time.Duration // longest wait between failed recovery attempts
 	nickStepDelay     time.Duration // pause between NickServ commands
+
+	// Channel keeping (see channels.go); shortened in tests.
+	channels             *channelKeeper
+	channelCheckInterval time.Duration // how often to rejoin any missing channel
+	kickRejoinDelay      time.Duration // wait after a kick before rejoining
+	kickMaxDelay         time.Duration // longest wait, after repeated kicks
+	kickMemory           time.Duration // kicks further apart than this start over
 }
 
 func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
@@ -69,7 +78,13 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		nickCheckInterval: 10 * time.Second,
 		nickMaxBackoff:    5 * time.Minute,
 		nickStepDelay:     time.Second,
+
+		channelCheckInterval: 30 * time.Second,
+		kickRejoinDelay:      5 * time.Second,
+		kickMaxDelay:         5 * time.Minute,
+		kickMemory:           10 * time.Minute,
 	}
+	i.channels = newChannelKeeper(i)
 
 	// ircevent updates CurrentNick before our callbacks run, so a NICK whose
 	// new value matches it is our own nick changing.
@@ -79,7 +94,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		}
 	})
 	conn.AddConnectCallback(func(ircmsg.Message) {
-		log.Info().Str("nick", conn.CurrentNick()).Str("channel", cfg.Channel).Msg("irc connected, joining")
+		log.Info().Str("nick", conn.CurrentNick()).Strs("channels", cfg.Channels).Msg("irc connected")
 		// Identify straight away when we got our nick, before NickServ's
 		// protection renames us to a Guest nick. (If we didn't get it, nick
 		// recovery identifies once it has it back.) Behind ZNC this is
@@ -87,10 +102,10 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		if cfg.NickServPassword != "" && conn.CurrentNick() == cfg.Nick {
 			_ = conn.Privmsg("NickServ", "IDENTIFY "+cfg.NickServPassword)
 		}
-		if err := conn.Join(cfg.Channel); err != nil {
-			log.Error().Err(err).Msg("join channel")
-		}
 	})
+	// Joining happens in the channel keeper's connect callback, registered
+	// after the one above so we IDENTIFY first and get auto-voice on join.
+	i.channels.register()
 	conn.AddDisconnectCallback(func(ircmsg.Message) {
 		log.Warn().Msg("irc disconnected")
 	})
@@ -177,6 +192,7 @@ func (i *IRC) Run(ctx context.Context) {
 	}()
 	go i.sendLoop(ctx)
 	go i.recoverNickLoop(ctx)
+	go i.channels.loop(ctx)
 
 	i.conn.Loop()
 }
@@ -224,11 +240,13 @@ func (i *IRC) recoverNickLoop(ctx context.Context) {
 		}
 		if i.conn.CurrentNick() == i.cfg.Nick {
 			i.log.Info().Str("nick", i.cfg.Nick).Msg("nick recovered")
-			// We joined the channel before we were identified, so ChanServ
+			// We joined our channels before we were identified, so ChanServ
 			// never gave us our access modes (e.g. auto-voice). Anope only
 			// re-checks them on IDENTIFY, and RECOVER logs us in without
 			// that, so ask ChanServ to apply them now.
-			_ = i.conn.Privmsg("ChanServ", "UP "+i.cfg.Channel)
+			for _, ch := range i.cfg.Channels {
+				_ = i.conn.Privmsg("ChanServ", "UP "+ch)
+			}
 			wait = i.nickCheckInterval
 			continue
 		}

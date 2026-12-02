@@ -27,6 +27,10 @@ HTTP API.
   (`RECOVER`/`RELEASE`/`IDENTIFY`) and asks ChanServ for its voice again.
 - **#subsplease mirror.** Trusted SubsPlease releases also go to
   `#subsplease`.
+- **Stays in its channels.** It joins `#nyaannounce` and `#subsplease` on
+  connect and keeps checking: after a kick it rejoins (waiting longer if
+  kicks keep coming), and any channel it's missing gets rejoined within 30
+  seconds.
 - **HTTP API** with the latest releases and single-release lookups.
 - **Single static binary**, or Docker.
 
@@ -85,7 +89,7 @@ Read from environment variables or a `.env` file in the working directory
 | `IRC_NICK` | yes | The bot's nick |
 | `IRC_PASSWORD` | | Server password (e.g. your ZNC login, `user:pass`) |
 | `IRC_NICKSERV_PASSWORD` | | NickServ password, used to identify and recover the nick |
-| `IRC_CHANNEL` | | Announcement channel, default `#nyaannounce` |
+| `IRC_CHANNEL` | | Announcement channel, default `#nyaannounce`. The bot also stays in `#subsplease` |
 | `ANNOUNCE_ON_EMPTY_DB` | | `true` to announce everything even when the database is empty (default `false`) |
 | `MONGO_USER`, `MONGO_PASSWORD` | | Credentials for the Mongo container in `docker-compose.yml`; set your own |
 

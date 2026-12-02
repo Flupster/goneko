@@ -38,6 +38,12 @@ type fakeServerOpts struct {
 	// refuseTarget makes the server answer PRIVMSGs to it with
 	// 404 ERR_CANNOTSENDTOCHAN instead of delivering them.
 	refuseTarget string
+	// refuseJoins makes the server refuse this many JOINs (474, banned)
+	// before accepting them.
+	refuseJoins int
+	// kickOnFirstJoin makes the server kick the client right after its
+	// first successful JOIN.
+	kickOnFirstJoin bool
 }
 
 // fakeIRCServer accepts one client, completes registration, and reports every
@@ -59,6 +65,7 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 
 		var nick string
 		gotUser, registered := false, false
+		joinsRefused, kicked := 0, false
 		// Like a real server, only welcome the client once it has both sent
 		// USER and been given a nick it's allowed to use.
 		maybeWelcome := func() {
@@ -109,6 +116,22 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 			case "USER":
 				gotUser = true
 				maybeWelcome()
+			case "JOIN":
+				if len(fields) < 2 {
+					break
+				}
+				channel := fields[1]
+				if joinsRefused < opts.refuseJoins {
+					joinsRefused++
+					send(":fake 474 " + nick + " " + channel + " :Cannot join channel (+b)")
+					break
+				}
+				// Like a real server, confirm the join back to the client.
+				send(":" + nick + "!u@h JOIN " + channel)
+				if opts.kickOnFirstJoin && !kicked {
+					kicked = true
+					send(":ChanOp!u@h KICK " + channel + " " + nick + " :testing kicks")
+				}
 			case "PING":
 				send(":fake PONG fake " + fields[1])
 			}
@@ -150,7 +173,7 @@ func collect(t *testing.T, ctx context.Context, lines <-chan line, done func([]l
 
 func TestIRC_JoinsAndRateLimitsMessages(t *testing.T) {
 	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Password: "pass", Channel: "#nyaannounce"}, zerolog.Nop())
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Password: "pass", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -213,7 +236,7 @@ func recoverySteps(t *testing.T, ctx context.Context, lines <-chan line, n int) 
 // newRecoveryIRC returns a client with recovery timings shrunk for tests.
 func newRecoveryIRC(host, port, password string) *IRC {
 	irc := NewIRC(IRCConfig{
-		Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce",
+		Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"},
 		NickServPassword: password,
 	}, zerolog.Nop())
 	irc.nickCheckInterval = 100 * time.Millisecond
@@ -366,7 +389,7 @@ func TestIRC_LogsNickServNoticesWithoutFormatting(t *testing.T) {
 		nickServNotice: "You have regained control of \x02NekoNeko\x02 \x1fnow\x1f \x034red\x0f.",
 	})
 	var logs syncBuffer
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"}}, zerolog.New(&logs))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -380,7 +403,7 @@ func TestIRC_LogsNickServNoticesWithoutFormatting(t *testing.T) {
 }
 
 func TestIRCSay_DropsWhenQueueFull(t *testing.T) {
-	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channel: "#nyaannounce"}, zerolog.Nop())
+	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
 	for range sendQueueSize + 10 {
 		irc.Say("#nyaannounce", "hi")
 	}
@@ -390,7 +413,7 @@ func TestIRCSay_DropsWhenQueueFull(t *testing.T) {
 func TestIRC_LogsChanServNotices(t *testing.T) {
 	host, port, _ := fakeIRCServer(t, fakeServerOpts{chanServNotice: "Channel \x02#nyaannounce\x02 isn't registered."})
 	var logs syncBuffer
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"}}, zerolog.New(&logs))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -404,7 +427,7 @@ func TestIRC_LogsChanServNotices(t *testing.T) {
 func TestIRC_WarnsWhenServerRefusesMessage(t *testing.T) {
 	host, port, _ := fakeIRCServer(t, fakeServerOpts{refuseTarget: "#subsplease"})
 	var logs syncBuffer
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"}, zerolog.New(&logs))
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"}}, zerolog.New(&logs))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -423,7 +446,7 @@ func TestIRC_DebugLogsTrafficWithoutSecrets(t *testing.T) {
 	host, port, _ := fakeIRCServer(t, fakeServerOpts{})
 	var logs syncBuffer
 	irc := NewIRC(IRCConfig{
-		Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce",
+		Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"},
 		Password: "znc-user:znc-secret", NickServPassword: "hunter2",
 	}, zerolog.New(&logs).Level(zerolog.DebugLevel))
 
@@ -449,7 +472,7 @@ func TestIRC_DebugLogsTrafficWithoutSecrets(t *testing.T) {
 func TestIRC_NoTrafficLogAboveDebug(t *testing.T) {
 	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
 	var logs syncBuffer
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channel: "#nyaannounce"},
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"}},
 		zerolog.New(&logs).Level(zerolog.InfoLevel))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -461,4 +484,114 @@ func TestIRC_NoTrafficLogAboveDebug(t *testing.T) {
 	})
 	time.Sleep(100 * time.Millisecond)
 	assert.NotContains(t, logs.String(), "irc traffic")
+}
+
+// newChannelTestIRC returns a client with channel-keeping timings shrunk
+// for tests.
+func newChannelTestIRC(host, port string, channels ...string) *IRC {
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: channels}, zerolog.Nop())
+	irc.channelCheckInterval = 100 * time.Millisecond
+	irc.kickRejoinDelay = 200 * time.Millisecond
+	return irc
+}
+
+// joins collects the client's JOIN lines until n have been seen.
+func joins(t *testing.T, ctx context.Context, lines <-chan line, n int) []line {
+	t.Helper()
+	var got []line
+	collect(t, ctx, lines, func(ls []line) bool {
+		if len(ls) > 0 && strings.HasPrefix(ls[len(ls)-1].text, "JOIN ") {
+			got = append(got, ls[len(ls)-1])
+		}
+		return len(got) == n
+	})
+	return got
+}
+
+func TestIRC_JoinsEveryChannel(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	irc := newChannelTestIRC(host, port, "#nyaannounce", "#subsplease")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	got := joins(t, ctx, lines, 2)
+	assert.Equal(t, "JOIN #nyaannounce", got[0].text)
+	assert.Equal(t, "JOIN #subsplease", got[1].text)
+
+	// Once the server confirms them, the keeper knows it's in both and stops
+	// rejoining.
+	require.Eventually(t, func() bool { return len(irc.channels.missing()) == 0 }, 2*time.Second, 10*time.Millisecond)
+	assert.Never(t, func() bool {
+		select {
+		case l := <-lines:
+			return strings.HasPrefix(l.text, "JOIN ")
+		default:
+			return false
+		}
+	}, 400*time.Millisecond, 10*time.Millisecond, "no extra JOINs once we're in both")
+}
+
+func TestIRC_RejoinsAfterKick(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{kickOnFirstJoin: true})
+	irc := newChannelTestIRC(host, port, "#nyaannounce")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	got := joins(t, ctx, lines, 2)
+	assert.Equal(t, "JOIN #nyaannounce", got[1].text, "rejoined after the kick")
+	assert.GreaterOrEqual(t, got[1].at.Sub(got[0].at), irc.kickRejoinDelay-20*time.Millisecond,
+		"waited kickRejoinDelay before rejoining")
+	require.Eventually(t, func() bool { return len(irc.channels.missing()) == 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestIRC_RetriesRefusedJoin(t *testing.T) {
+	// Banned for the first two attempts, then let in.
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{refuseJoins: 2})
+	irc := newChannelTestIRC(host, port, "#nyaannounce")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	joins(t, ctx, lines, 3)
+	require.Eventually(t, func() bool { return len(irc.channels.missing()) == 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestChannelKeeper_KickBackoff(t *testing.T) {
+	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channels: []string{"#a"}}, zerolog.Nop())
+	k := irc.channels
+
+	// Repeated kicks double the wait, up to the cap.
+	var delays []time.Duration
+	for range 9 {
+		delays = append(delays, k.kicked("#a"))
+	}
+	assert.Equal(t, []time.Duration{
+		5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second,
+		160 * time.Second, 5 * time.Minute, 5 * time.Minute, 5 * time.Minute,
+	}, delays)
+
+	// While waiting, the channel isn't joined; a kick long ago starts over.
+	assert.Empty(t, k.missing(), "don't rejoin before the delay is up")
+	k.kick["#a"] = kickState{last: time.Now().Add(-time.Hour), delay: 5 * time.Minute}
+	assert.Equal(t, 5*time.Second, k.kicked("#a"))
+}
+
+func TestIRC_JoinsImmediatelyOnConnect(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	// Default timings: the periodic check is 30s away, so a JOIN within the
+	// test can only come from connecting.
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce", "#subsplease"}}, zerolog.Nop())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	got := joins(t, ctx, lines, 2)
+	assert.Equal(t, "JOIN #nyaannounce", got[0].text)
+	assert.Equal(t, "JOIN #subsplease", got[1].text)
 }
