@@ -1,0 +1,51 @@
+# GoReleaser: builds the release binaries and the GitHub Release.
+# Run by .github/workflows/release.yml when a v* tag is pushed.
+# Try it locally without publishing: goreleaser release --snapshot --clean
+version: 2
+
+project_name: goneko
+
+# Inside dist/ (gitignored); --clean only wipes this subfolder.
+dist: dist/release
+
+builds:
+  - id: goneko
+    main: .
+    binary: goneko
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ignore:
+      - goos: windows
+        goarch: arm64
+    flags:
+      - -trimpath
+    ldflags:
+      # .Tag keeps the leading "v", e.g. v1.2.3, as `goneko --version` shows.
+      - -s -w -X main.version={{ .Tag }}
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - .env.example
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^Merge "
+
+release:
+  footer: |
+    **Docker:** `docker pull ghcr.io/flupster/goneko:{{ .Tag }}` (linux/amd64, linux/arm64)
