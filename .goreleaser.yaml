@@ -47,4 +47,4 @@ changelog:
 
 release:
   footer: |
-    **Docker:** `docker pull ghcr.io/flupster/goneko:{{ .Tag }}` (linux/amd64, linux/arm64)
+    **Docker:** `docker pull ghcr.io/flupster/goneko:{{ .Version }}` (linux/amd64, linux/arm64)
