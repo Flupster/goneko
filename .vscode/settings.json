@@ -1,0 +1,17 @@
+{
+  // Run tests from VS Code the way scripts/dev-test.sh does: with the live
+  // IRC and Mongo tests switched on against the dev network. Start it first:
+  //   docker compose -f docker-compose.dev.yml up -d --build mongo plexus anope seed
+  // (Without the network these tests fail with "connection refused" rather
+  // than being skipped. Remove the two variables to skip them again.)
+  "go.testEnvVars": {
+    "IRC_TEST_ADDR": "127.0.0.1:6667",
+    "MONGO_TEST_URI": "mongodb://neko:neko@localhost:27017/neko_test?authSource=admin"
+  },
+  // -v shows each test's log lines (NickServ replies etc.) in the Test
+  // Results panel; -count=1 stops Go reusing a cached result when only the
+  // network changed.
+  "go.testFlags": ["-v", "-count=1"],
+  // The IRC tests wait out the 1-message-per-second limit and nick checks.
+  "go.testTimeout": "2m"
+}

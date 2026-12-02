@@ -91,6 +91,11 @@ IRC_TEST_ADDR=127.0.0.1:6667 go test -count=1 -v -run Live ./internal/announce
 They use their own nicks, so they don't disturb a bot already running as
 `NekoNeko`. Without `IRC_TEST_ADDR` they're skipped.
 
+From VS Code's Testing panel they run too: `.vscode/settings.json` sets
+`IRC_TEST_ADDR` and `MONGO_TEST_URI` (plus `-v` so their output shows in Test
+Results). The dev network has to be up first, otherwise they fail with
+"connection refused".
+
 ## Auto-voice in #nyaannounce
 
 The seed already does this on every start. By hand (e.g. for another
