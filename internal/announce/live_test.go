@@ -35,6 +35,11 @@ const (
 	// only exists on the local dev network.
 	liveNick     = "NekoTest"
 	liveNickPass = "nekotest-dev-only"
+
+	// liveAdmin founded liveChannel: dev/irc/seed/seed.py registers both on
+	// every start of the dev network. It can kick through ChanServ.
+	liveAdmin     = "NekoAdmin"
+	liveAdminPass = "nekoadmin-dev-only"
 )
 
 func liveAddr(t *testing.T) (host, port string) {
@@ -177,7 +182,7 @@ func TestLive_Announcements(t *testing.T) {
 	watcher := dialLive(t, host, port, fmt.Sprintf("NekoWatch%03d", rand.IntN(1000)))
 	watcher.join(liveChannel)
 
-	bot := newLiveBot(IRCConfig{Host: host, Port: port, Nick: "NekoLive", Channel: liveChannel})
+	bot := newLiveBot(IRCConfig{Host: host, Port: port, Nick: "NekoLive", Channels: []string{liveChannel}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	go bot.Run(ctx)
@@ -241,7 +246,7 @@ func TestLive_NickRecovery(t *testing.T) {
 	thief.say(liveChannel, "(live test) I'm squatting on "+liveNick+", the bot should take it back")
 
 	bot := newLiveBot(IRCConfig{
-		Host: host, Port: port, Nick: liveNick, NickServPassword: liveNickPass, Channel: liveChannel,
+		Host: host, Port: port, Nick: liveNick, NickServPassword: liveNickPass, Channels: []string{liveChannel},
 	})
 	bot.nickCheckInterval = 2 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -259,5 +264,43 @@ func TestLive_NickRecovery(t *testing.T) {
 	require.Eventually(t, func() bool { return bot.conn.CurrentNick() == liveNick }, 10*time.Second, 100*time.Millisecond)
 
 	bot.Say(liveChannel, "(live test) nick recovery worked, I'm "+liveNick+" again")
+	time.Sleep(2 * sendInterval) // let the rate-limited send go out before we quit
+}
+
+func TestLive_RejoinsAfterKick(t *testing.T) {
+	host, port := liveAddr(t)
+
+	// The channel founder, to do the kicking (through ChanServ).
+	admin := dialLive(t, host, port, liveAdmin)
+	admin.send("PRIVMSG NickServ :IDENTIFY " + liveAdmin + " " + liveAdminPass)
+	admin.expect(10*time.Second, "NickServ IDENTIFY reply", func(l string) bool {
+		return strings.HasPrefix(l, ":NickServ!") && strings.Contains(l, "Password accepted")
+	})
+	admin.join(liveChannel)
+
+	bot := newLiveBot(IRCConfig{Host: host, Port: port, Nick: "NekoKeep", Channels: []string{liveChannel, SubsPleaseChannel}})
+	bot.kickRejoinDelay = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	go bot.Run(ctx)
+
+	// It joins both of its channels on connect.
+	admin.expect(15*time.Second, "bot join", func(l string) bool {
+		return strings.HasPrefix(l, ":NekoKeep!") && strings.Contains(l, " JOIN ")
+	})
+	require.Eventually(t, func() bool { return len(bot.channels.missing()) == 0 }, 10*time.Second, 100*time.Millisecond,
+		"bot should be in %s and %s", liveChannel, SubsPleaseChannel)
+
+	admin.send("PRIVMSG ChanServ :KICK " + liveChannel + " NekoKeep (live test) the bot should come back")
+	admin.expect(10*time.Second, "the kick", func(l string) bool {
+		return strings.Contains(l, " KICK "+liveChannel+" NekoKeep ")
+	})
+	kickedAt := time.Now()
+	admin.expect(15*time.Second, "bot rejoining", func(l string) bool {
+		return strings.HasPrefix(l, ":NekoKeep!") && strings.Contains(l, " JOIN ")
+	})
+	assert.GreaterOrEqual(t, time.Since(kickedAt), bot.kickRejoinDelay-200*time.Millisecond, "waited before rejoining")
+
+	bot.Say(liveChannel, "(live test) kicked and rejoined")
 	time.Sleep(2 * sendInterval) // let the rate-limited send go out before we quit
 }

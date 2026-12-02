@@ -140,7 +140,8 @@ func run(log zerolog.Logger, apiAddr string) error {
 		Nick:             cfg.GetString("IRC_NICK"),
 		Password:         cfg.GetString("IRC_PASSWORD"),
 		NickServPassword: cfg.GetString("IRC_NICKSERV_PASSWORD"),
-		Channel:          channel,
+		// Every channel we post to: the announcements and #subsplease.
+		Channels: []string{channel, announce.SubsPleaseChannel},
 	}
 	if ircCfg.Host == "" || ircCfg.Port == "" || ircCfg.Nick == "" {
 		return errors.New("IRC_HOST, IRC_PORT and IRC_NICK must be set")
