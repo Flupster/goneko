@@ -26,14 +26,10 @@ builds:
       - -s -w -X main.version={{ .Tag }}
 
 archives:
-  - formats: [tar.gz]
-    format_overrides:
-      - goos: windows
-        formats: [zip]
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files:
-      - README.md
-      - .env.example
+  # Upload the plain binaries, named like scripts/build.sh's dist/ files
+  # (goneko_linux_amd64, goneko_windows_amd64.exe, ...), not archives.
+  - formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
   name_template: SHA256SUMS
