@@ -1,5 +1,7 @@
 # goneko
 
+[![CI](https://github.com/Flupster/goneko/actions/workflows/ci.yml/badge.svg)](https://github.com/Flupster/goneko/actions/workflows/ci.yml)
+
 Go bot that watches [nyaa.si](https://nyaa.si) and announces new releases on
 IRC (Rizon `#nyaannounce`) in a format [autobrr](https://autobrr.com) can
 parse. It also stores every release in MongoDB and serves them over a small
@@ -30,30 +32,45 @@ HTTP API.
 
 ## Running it
 
+### Release binaries
+
+Download the archive for your platform from
+[Releases](https://github.com/Flupster/goneko/releases) and run `goneko`. The
+binaries are static and carry their own CA certificates, so they also work on
+minimal images (`debian:*-slim`, `scratch`).
+
 ### Docker
+
+Release images are on the GitHub Container Registry for linux/amd64 and
+linux/arm64:
+
+```sh
+docker pull ghcr.io/flupster/goneko:latest
+```
+
+Or build and run it with MongoDB from this repository:
 
 ```sh
 cp .env.example .env   # then fill it in (see Configuration)
 docker compose up -d --build
 ```
 
-This starts MongoDB and the bot. `IRC_HOST` must be reachable from inside the
-container (e.g. your ZNC bouncer), not `127.0.0.1`.
+`IRC_HOST` must be reachable from inside the container (e.g. your ZNC
+bouncer), not `127.0.0.1`.
 
-### Prebuilt binary
+### From source
 
 ```sh
 scripts/build.sh                 # Linux, macOS and Windows binaries in dist/
 ./dist/goneko_linux_amd64
 ```
 
-The binaries are static, but they use the system's CA certificates for
-HTTPS. On minimal images install them first, e.g. on Debian:
-`apt-get install -y ca-certificates`.
+### Flags
 
-Flags: `--debug` (verbose logging, including every IRC line in and out with
-passwords masked) and `--api-addr` (default `:9050`, empty to disable the
-API).
+- `--debug`: verbose logging, including every IRC line in and out
+  (passwords masked)
+- `--api-addr`: HTTP API address, default `:9050`; empty disables the API
+- `--version`: print the version (it's also logged on startup)
 
 ## Configuration
 
@@ -117,6 +134,25 @@ page, which isn't committed: `scripts/dev-test.sh` downloads it once to
 `/tmp/goneko/` (without it, those tests are skipped). VS Code is set up to
 run all of this from its Testing panel (`.vscode/settings.json`).
 
+## Releasing
+
+Push a version tag and GitHub Actions does the rest:
+
+```sh
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+That builds the binaries and creates the GitHub Release (GoReleaser, see
+[`.goreleaser.yaml`](.goreleaser.yaml)), then pushes the Docker image tagged
+`1.2.3`, `1.2` and `latest`.
+
+## Contributing
+
+`main` is protected: changes go in through pull requests, and CI (lint, unit
+tests, integration tests on the dev network, Docker build) has to pass before
+they can be merged.
+
 ## Project layout
 
 ```
@@ -127,4 +163,5 @@ internal/announce       announcement format, IRC client, nick recovery
 internal/api            HTTP API
 dev/irc                 local Rizon-like IRC network for development
 scripts/                dev-test.sh, build.sh
+.github/workflows       CI and releases
 ```
