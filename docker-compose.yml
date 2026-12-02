@@ -34,7 +34,7 @@ services:
       # save the page without announcing it instead of flooding the channel
       # with ~75 messages. Fixed here so a .env can't switch it on in prod.
       ANNOUNCE_ON_EMPTY_DB: "false"
-    # Pass flags here, e.g. ["--dry-run"] or ["--debug"].
+    # Pass flags here, e.g. ["--debug"].
     command: []
     ports:
       - "127.0.0.1:9050:9050"

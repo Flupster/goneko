@@ -1,4 +1,4 @@
-// Package announce formats releases and sends them to IRC (or the console).
+// Package announce formats releases and sends them to IRC.
 package announce
 
 import (
@@ -16,13 +16,6 @@ import (
 // Sender delivers a message to an IRC target.
 type Sender interface {
 	Say(target, message string)
-}
-
-// Console is a Sender that only prints; used for --dry-run.
-type Console struct{}
-
-func (Console) Say(target, message string) {
-	fmt.Printf("[dry-run] %s: %s\n", target, message)
 }
 
 type Announcer struct {

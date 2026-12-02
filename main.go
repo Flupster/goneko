@@ -30,7 +30,6 @@ import (
 const scrapeInterval = 30 * time.Second
 
 func main() {
-	dryRun := flag.Bool("dry-run", false, "print announcements to the console instead of sending them to IRC")
 	apiAddr := flag.String("api-addr", ":9050", "HTTP API listen address (empty to disable)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -41,7 +40,7 @@ func main() {
 	}
 	log := newLogger(level)
 
-	if err := run(log, *dryRun, *apiAddr); err != nil {
+	if err := run(log, *apiAddr); err != nil {
 		log.Error().Str("component", "main").Err(err).Msg("fatal")
 		os.Exit(1)
 	}
@@ -63,7 +62,7 @@ func loadConfig() (*viper.Viper, error) {
 // defaultChannel is where announcements go unless IRC_CHANNEL says otherwise.
 const defaultChannel = "#nyaannounce"
 
-func run(log zerolog.Logger, dryRun bool, apiAddr string) error {
+func run(log zerolog.Logger, apiAddr string) error {
 	mainLog := log.With().Str("component", "main").Logger()
 	cfg, err := loadConfig()
 	if err != nil {
@@ -83,41 +82,34 @@ func run(log zerolog.Logger, dryRun bool, apiAddr string) error {
 	}
 	defer db.Close(context.Background())
 
-	// IRC (or console in dry-run mode)
+	// IRC. To try the bot without touching a real network, run it against
+	// the local Rizon-like dev network (docker-compose.dev.yml).
 	channel := cfg.GetString("IRC_CHANNEL")
 	if channel == "" {
 		channel = defaultChannel
 	}
-	var sender announce.Sender
-	// ircDone is closed once the IRC client has quit (immediately in dry-run).
-	ircDone := make(chan struct{})
-	if dryRun {
-		mainLog.Info().Msg("dry-run: announcements will be printed, not sent to IRC")
-		close(ircDone)
-		sender = announce.Console{}
-	} else {
-		ircCfg := announce.IRCConfig{
-			Host:             cfg.GetString("IRC_HOST"),
-			Port:             cfg.GetString("IRC_PORT"),
-			Nick:             cfg.GetString("IRC_NICK"),
-			Password:         cfg.GetString("IRC_PASSWORD"),
-			NickServPassword: cfg.GetString("IRC_NICKSERV_PASSWORD"),
-			Channel:          channel,
-		}
-		if ircCfg.Host == "" || ircCfg.Port == "" || ircCfg.Nick == "" {
-			return errors.New("IRC_HOST, IRC_PORT and IRC_NICK must be set (or use --dry-run)")
-		}
-		if _, err := strconv.ParseUint(ircCfg.Port, 10, 16); err != nil {
-			return fmt.Errorf("IRC_PORT %q is not a valid port", ircCfg.Port)
-		}
-		bot := announce.NewIRC(ircCfg, log.With().Str("component", "irc").Logger())
-		go func() {
-			bot.Run(ctx)
-			close(ircDone)
-		}()
-		sender = bot
+	ircCfg := announce.IRCConfig{
+		Host:             cfg.GetString("IRC_HOST"),
+		Port:             cfg.GetString("IRC_PORT"),
+		Nick:             cfg.GetString("IRC_NICK"),
+		Password:         cfg.GetString("IRC_PASSWORD"),
+		NickServPassword: cfg.GetString("IRC_NICKSERV_PASSWORD"),
+		Channel:          channel,
 	}
-	announcer := &announce.Announcer{Sender: sender, Channel: channel, Log: log.With().Str("component", "announce").Logger()}
+	if ircCfg.Host == "" || ircCfg.Port == "" || ircCfg.Nick == "" {
+		return errors.New("IRC_HOST, IRC_PORT and IRC_NICK must be set")
+	}
+	if _, err := strconv.ParseUint(ircCfg.Port, 10, 16); err != nil {
+		return fmt.Errorf("IRC_PORT %q is not a valid port", ircCfg.Port)
+	}
+	bot := announce.NewIRC(ircCfg, log.With().Str("component", "irc").Logger())
+	// ircDone is closed once the IRC client has quit.
+	ircDone := make(chan struct{})
+	go func() {
+		bot.Run(ctx)
+		close(ircDone)
+	}()
+	announcer := &announce.Announcer{Sender: bot, Channel: channel, Log: log.With().Str("component", "announce").Logger()}
 
 	announceOnEmptyDB := cfg.GetBool("ANNOUNCE_ON_EMPTY_DB")
 	if announceOnEmptyDB {
