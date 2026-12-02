@@ -36,8 +36,11 @@ checksum:
   algorithm: sha256
 
 changelog:
-  use: github
-  sort: asc
+  # Just the commit messages, newest first. Deliberately no author names or
+  # emails (the default "github" changelog appends "(name <email>)").
+  use: git
+  sort: ""
+  format: "{{ .Message }}"
   filters:
     exclude:
       - "^Merge "
