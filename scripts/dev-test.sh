@@ -5,6 +5,8 @@
 #   scripts/dev-test.sh             # test, then launch the app
 #   scripts/dev-test.sh --no-app    # test only
 #   scripts/dev-test.sh --down      # stop and remove all the dev containers
+#   scripts/dev-test.sh --no-fetch  # never download the nyaa.si page (CI);
+#                                   # the tests that need it are skipped
 #
 # Uses docker-compose.dev.yml: Mongo + plexus4 + Anope, seeded with
 # NekoNeko and #nyaannounce. Everything starts empty on every run.
@@ -16,12 +18,14 @@ cd "$(dirname "$0")/.."
 
 launch_app=true
 down=false
+fetch=true
 for arg in "$@"; do
 	case "$arg" in
 	--no-app) launch_app=false ;;
 	--down) down=true ;;
+	--no-fetch) fetch=false ;;
 	-h | --help)
-		sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*)
@@ -54,6 +58,8 @@ export NYAA_INDEX="${NYAA_INDEX:-/tmp/goneko/nyaa-index.html}"
 step "nyaa.si front page for the tests"
 if [ -s "$NYAA_INDEX" ]; then
 	echo "using $NYAA_INDEX (delete it to fetch a fresh copy)"
+elif ! $fetch; then
+	echo "not downloading it (--no-fetch): the tests that need it will be skipped"
 else
 	if [ -n "$app_was_running" ]; then
 		# nyaa bans clients that request too often, and the app we just
