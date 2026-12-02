@@ -34,8 +34,9 @@ HTTP API.
 
 ### Release binaries
 
-Download the archive for your platform from
-[Releases](https://github.com/Flupster/goneko/releases) and run `goneko`. The
+Download the binary for your platform from
+[Releases](https://github.com/Flupster/goneko/releases) (e.g.
+`goneko_linux_amd64`; `SHA256SUMS` lists the checksums) and run it. The
 binaries are static and carry their own CA certificates, so they also work on
 minimal images (`debian:*-slim`, `scratch`).
 
