@@ -388,6 +388,11 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 	s.countStored(ctx)
 	empty, err := s.db.IsEmpty(ctx)
 	wasEmpty := err == nil && empty
+	if wasEmpty {
+		// Whatever was counted before is gone (Mongo lost its data).
+		metrics.ReleasesStored.Set(0)
+		s.counted = true
+	}
 	if err != nil {
 		s.log.Error().Err(err).Msg("couldn't check whether the database is empty, announcing as normal")
 	} else if wasEmpty && len(releases) > 0 {

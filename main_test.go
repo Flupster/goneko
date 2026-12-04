@@ -422,3 +422,14 @@ func (f *flakyDB) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
 	}
 	return f.fakeDB.Upsert(ctx, r)
 }
+
+func TestReleasesStored_ResetsWhenTheDatabaseEmpties(t *testing.T) {
+	db := newFakeDB(1, 2, 3)
+	s, _, _ := newTestScraper(db, false)
+	s.countStored(context.Background())
+	assert.Equal(t, 3.0, testutil.ToFloat64(metrics.ReleasesStored))
+
+	clear(db.ids) // Mongo lost its data
+	s.process(context.Background(), page(1, 2))
+	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.ReleasesStored), "not 3+2")
+}
