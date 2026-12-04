@@ -241,6 +241,10 @@ func run(log zerolog.Logger, apiAddr string) error {
 	return nil
 }
 
+// maxSaveFailures is how many releases in a row may fail to save before
+// process gives up on the rest of the page.
+const maxSaveFailures = 3
+
 // releaseStore is what the scraper needs from the database (*store.Store).
 type releaseStore interface {
 	IsEmpty(ctx context.Context) (bool, error)
@@ -397,15 +401,28 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 		}
 	}
 
-	newCount, announced := 0, 0
+	newCount, announced, failures := 0, 0, 0
 	// Oldest first, so announcements come out in publish order.
 	for i := len(releases) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			// Shutting down. What isn't saved yet is still new next time.
+			s.log.Debug().Int("left", i+1).Msg("shutting down mid-page")
+			break
+		}
 		r := releases[i]
 		isNew, err := s.db.Upsert(ctx, r)
 		if err != nil {
 			s.log.Error().Err(err).Int64("id", r.ID).Msg("save release")
+			if failures++; failures >= maxSaveFailures {
+				// Mongo is down, most likely: don't spend a timeout on every
+				// release. The rest aren't saved, so the next scrape that
+				// can save them still finds them new and announces them.
+				s.log.Error().Int("left", i).Msg("saving keeps failing, leaving the rest of the page for the next scrape")
+				break
+			}
 			continue
 		}
+		failures = 0
 		if !isNew {
 			continue
 		}

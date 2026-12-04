@@ -24,6 +24,8 @@ import (
 type fakeDB struct {
 	ids        map[int64]bool
 	isEmptyErr error
+	upsertErr  error // every Upsert fails with this, if set
+	upserts    int   // Upsert calls
 }
 
 func newFakeDB(ids ...int64) *fakeDB {
@@ -39,6 +41,10 @@ func (f *fakeDB) IsEmpty(context.Context) (bool, error) {
 }
 
 func (f *fakeDB) Upsert(_ context.Context, r nyaa.Release) (bool, error) {
+	f.upserts++
+	if f.upsertErr != nil {
+		return false, f.upsertErr
+	}
 	isNew := !f.ids[r.ID]
 	f.ids[r.ID] = true
 	return isNew, nil
@@ -369,4 +375,50 @@ func TestProcess_DetectDelayIsNeverNegative(t *testing.T) {
 	// Our clock behind nyaa's: published "in the future".
 	s.process(context.Background(), []nyaa.Release{{ID: 2, PubDate: time.Now().Add(time.Minute)}})
 	assert.Equal(t, before, sum())
+}
+
+func TestProcess_GivesUpOnThePageWhenSavingKeepsFailing(t *testing.T) {
+	db := newFakeDB(1)
+	db.upsertErr = errors.New("server selection timeout")
+	s, ann, logs := newTestScraper(db, false)
+
+	s.process(context.Background(), page(2, 3, 4, 5, 6, 7))
+	assert.Equal(t, maxSaveFailures, db.upserts, "stops trying after a few failures in a row")
+	assert.Empty(t, ann.ids)
+	assert.Contains(t, logs.String(), `"left":3,"message":"saving keeps failing, leaving the rest of the page for the next scrape"`)
+
+	// Mongo is back: the next scrape finds them all still new.
+	db.upsertErr = nil
+	s.process(context.Background(), page(2, 3, 4, 5, 6, 7))
+	assert.Equal(t, []int64{2, 3, 4, 5, 6, 7}, ann.ids)
+}
+
+func TestProcess_OneFailureDoesntStopThePage(t *testing.T) {
+	db := &flakyDB{fakeDB: newFakeDB(1), failID: 3}
+	s, ann, _ := newTestScraper(db, false)
+	s.process(context.Background(), page(2, 3, 4))
+	assert.Equal(t, []int64{2, 4}, ann.ids)
+}
+
+func TestProcess_StopsMidPageOnShutdown(t *testing.T) {
+	db := newFakeDB(1)
+	s, ann, _ := newTestScraper(db, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.process(ctx, page(2, 3))
+	assert.Zero(t, db.upserts)
+	assert.Empty(t, ann.ids)
+}
+
+// flakyDB fails to save one release.
+type flakyDB struct {
+	*fakeDB
+	failID int64
+}
+
+func (f *flakyDB) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
+	if r.ID == f.failID {
+		return false, errors.New("bad document")
+	}
+	return f.fakeDB.Upsert(ctx, r)
 }
