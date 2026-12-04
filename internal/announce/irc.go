@@ -2,6 +2,7 @@ package announce
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"strings"
@@ -38,6 +39,8 @@ type IRCConfig struct {
 	// Channels the bot stays in: joined on connect, and rejoined if it's
 	// kicked or otherwise ends up outside one.
 	Channels []string
+	// TLS, if set, encrypts the connection (see TLSConfig). nil is plain TCP.
+	TLS *tls.Config
 }
 
 type outgoing struct {
@@ -86,9 +89,11 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		Timeout:       2 * time.Minute,
 		ReconnectFreq: 15 * time.Second,
 		Log:           zstdlog.NewStdLoggerWithLevel(log, zerolog.TraceLevel),
-		// With --debug, log every line in and out (minus NICK/JOIN/PART),
-		// with the server and NickServ passwords blanked.
-		DialContext: trafficDialer(log, cfg.Password, cfg.NickServPassword),
+		// Does the TLS handshake (if cfg.TLS) itself rather than through
+		// ircevent's UseTLS, so that with --debug it can still log every line
+		// in and out (minus NICK/JOIN/PART), with the server and NickServ
+		// passwords blanked.
+		DialContext: dialer(log, cfg.TLS, cfg.Password, cfg.NickServPassword),
 	}
 	i := &IRC{cfg: cfg, conn: conn, log: log, queue: make(chan outgoing, sendQueueSize),
 		nickCheckInterval: 10 * time.Second,
@@ -222,7 +227,7 @@ func (i *IRC) Say(target, message string) {
 // ircevent reconnects on its own once the first connection succeeds.
 func (i *IRC) Run(ctx context.Context) {
 	for {
-		i.log.Info().Str("server", i.conn.Server).Msg("connecting to irc")
+		i.log.Info().Str("server", i.conn.Server).Bool("tls", i.cfg.TLS != nil).Msg("connecting to irc")
 		err := i.conn.Connect()
 		if err == nil {
 			break

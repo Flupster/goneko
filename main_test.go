@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -432,4 +433,59 @@ func TestReleasesStored_ResetsWhenTheDatabaseEmpties(t *testing.T) {
 	clear(db.ids) // Mongo lost its data
 	s.process(context.Background(), page(1, 2))
 	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.ReleasesStored), "not 3+2")
+}
+
+func TestIRCConfig(t *testing.T) {
+	env := func(kv ...string) *viper.Viper {
+		v := viper.New()
+		v.Set("IRC_HOST", "znc.example")
+		v.Set("IRC_PORT", "6697")
+		v.Set("IRC_NICK", "NekoNeko")
+		for i := 0; i < len(kv); i += 2 {
+			v.Set(kv[i], kv[i+1])
+		}
+		return v
+	}
+
+	c, err := ircConfig(env())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"#nyaannounce", "#subsplease"}, c.Channels)
+	assert.Nil(t, c.TLS, "plain TCP unless IRC_TLS")
+
+	c, err = ircConfig(env("IRC_TLS", "true"))
+	require.NoError(t, err)
+	require.NotNil(t, c.TLS)
+	assert.Equal(t, "znc.example", c.TLS.ServerName)
+
+	c, err = ircConfig(env("IRC_TLS", "true", "IRC_TLS_FINGERPRINT", strings.Repeat("AB:", 31)+"AB"))
+	require.NoError(t, err)
+	assert.NotNil(t, c.TLS.VerifyPeerCertificate)
+
+	for _, tc := range []struct {
+		kv   []string
+		want string
+	}{
+		{[]string{"IRC_HOST", ""}, "IRC_HOST, IRC_PORT and IRC_NICK must be set"},
+		{[]string{"IRC_PORT", "70000"}, "not a valid port"},
+		{[]string{"IRC_TLS_FINGERPRINT", strings.Repeat("ab", 32)}, "set IRC_TLS=true"},
+		{[]string{"IRC_TLS", "true", "IRC_TLS_FINGERPRINT", "nope"}, "isn't a SHA-256 fingerprint"},
+	} {
+		_, err := ircConfig(env(tc.kv...))
+		assert.ErrorContains(t, err, tc.want, tc.kv)
+	}
+}
+
+func TestIsRemote(t *testing.T) {
+	for host, want := range map[string]bool{
+		"znc.minusten.tv": true,
+		"203.0.113.5":     true,
+		"127.0.0.1":       false,
+		"::1":             false,
+		"10.0.0.5":        false,
+		"192.168.1.2":     false,
+		"localhost":       false,
+		"plexus":          false, // a Docker service name
+	} {
+		assert.Equal(t, want, isRemote(host), host)
+	}
 }

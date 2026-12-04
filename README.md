@@ -101,9 +101,31 @@ Read from environment variables or a `.env` file in the working directory
 | `IRC_NICK` | yes | The bot's nick |
 | `IRC_PASSWORD` | | Server password (e.g. your ZNC login, `user:pass`) |
 | `IRC_NICKSERV_PASSWORD` | | NickServ password, used to identify and recover the nick |
+| `IRC_TLS` | | `true` to connect over TLS (default `false`); see [TLS](#tls) |
+| `IRC_TLS_FINGERPRINT` | | With `IRC_TLS`: trust the server's certificate by its SHA-256 fingerprint instead of a CA (for ZNC's self-signed certificate) |
 | `IRC_CHANNEL` | | Announcement channel, default `#nyaannounce`. The bot also stays in `#subsplease` |
 | `ANNOUNCE_ON_EMPTY_DB` | | `true` to announce everything even when the database is empty (default `false`) |
 | `MONGO_USER`, `MONGO_PASSWORD` | | Credentials for the Mongo container in `docker-compose.yml`; set your own |
+
+### TLS
+
+Without `IRC_TLS`, the connection is plain TCP, so `IRC_PASSWORD` (your ZNC
+login) and the NickServ password cross the network unencrypted. The bot
+warns about this at startup when `IRC_HOST` is another machine.
+
+Set `IRC_TLS=true` and point `IRC_PORT` at a TLS port (an SSL listener in
+ZNC, or 6697 on Rizon). The certificate is checked against the system's
+CAs. ZNC's own certificate is usually self-signed, so pin it instead:
+
+```sh
+openssl s_client -connect znc.example.com:6697 </dev/null 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256
+```
+
+and set `IRC_TLS_FINGERPRINT` to what it prints (`sha256 Fingerprint=AB:CD:...`,
+or just the hex).
+Only a server with exactly that certificate is accepted, and nothing is sent
+to any other.
 
 ## Health
 

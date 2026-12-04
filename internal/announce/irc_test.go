@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"net"
 	"strconv"
 	"strings"
@@ -62,6 +63,8 @@ type fakeServerOpts struct {
 	// dropOnList makes the server close the first connection when it gets a
 	// LIST, which the client sends once it has handled its JOIN.
 	dropOnList bool
+	// tlsCert makes the server speak TLS with this certificate.
+	tlsCert *tls.Certificate
 }
 
 // fakeIRCServer accepts clients one at a time (a reconnect is the next
@@ -71,6 +74,10 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { ln.Close() })
+	addr := ln.Addr().String()
+	if opts.tlsCert != nil {
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{*opts.tlsCert}})
+	}
 
 	out := make(chan line, 100)
 	handle := func(conn net.Conn, first bool) {
@@ -191,7 +198,7 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 		}
 	}()
 
-	host, port, err = net.SplitHostPort(ln.Addr().String())
+	host, port, err = net.SplitHostPort(addr)
 	require.NoError(t, err)
 	return host, port, out
 }

@@ -3,6 +3,8 @@ package announce
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"fmt"
 	"net"
 	"strings"
 
@@ -16,12 +18,11 @@ import (
 // still logged (at info) by the NICK callback in NewIRC.
 var trafficSkip = map[string]bool{"NICK": true, "JOIN": true, "PART": true}
 
-// trafficDialer returns a DialContext for ircevent that logs every IRC line
-// in and out at debug level, with secrets replaced by "***".
-//
-// It wraps the plain TCP socket, so it only sees readable lines while the
-// connection isn't TLS (ircevent adds TLS on top of whatever we return).
-func trafficDialer(log zerolog.Logger, secrets ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+// dialer returns a DialContext for ircevent that connects (over TLS if
+// tlsCfg isn't nil) and logs every IRC line in and out at debug level, with
+// secrets replaced by "***". The logging wraps the TLS connection, so it
+// sees the lines, not the encrypted bytes.
+func dialer(log zerolog.Logger, tlsCfg *tls.Config, secrets ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	var redact []string
 	for _, s := range secrets {
 		if s != "" {
@@ -34,6 +35,14 @@ func trafficDialer(log zerolog.Logger, secrets ...string) func(ctx context.Conte
 		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
+		}
+		if tlsCfg != nil {
+			tc := tls.Client(conn, tlsCfg)
+			if err := tc.HandshakeContext(ctx); err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("tls: %w", err)
+			}
+			conn = tc
 		}
 		return &trafficConn{
 			Conn: conn,
