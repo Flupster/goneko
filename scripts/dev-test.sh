@@ -7,6 +7,8 @@
 #   scripts/dev-test.sh --down      # stop and remove all the dev containers
 #   scripts/dev-test.sh --no-fetch  # never download the nyaa.si page (CI);
 #                                   # the tests that need it are skipped
+#   scripts/dev-test.sh --prebuilt  # use the plexus/anope images already
+#                                   # built (CI builds them with a cache)
 #
 # Uses docker-compose.dev.yml: Mongo + plexus4 + Anope, seeded with
 # NekoNeko and #nyaannounce. Everything starts empty on every run.
@@ -19,13 +21,15 @@ cd "$(dirname "$0")/.."
 launch_app=true
 down=false
 fetch=true
+build=--build
 for arg in "$@"; do
 	case "$arg" in
 	--no-app) launch_app=false ;;
 	--down) down=true ;;
 	--no-fetch) fetch=false ;;
+	--prebuilt) build=--no-build ;;
 	-h | --help)
-		sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*)
@@ -86,7 +90,9 @@ fi
 
 step "Building and starting a fresh network (mongo, plexus, anope, seed)"
 # --force-recreate: new containers, so the in-memory data starts empty.
-"${compose[@]}" up -d --build --force-recreate mongo plexus anope seed
+# With --prebuilt, --no-build: fail if the images are missing rather than
+# quietly spending minutes compiling them.
+"${compose[@]}" up -d "$build" --force-recreate mongo plexus anope seed
 
 step "Waiting for the seed to register NekoNeko and #nyaannounce"
 "${compose[@]}" wait seed >/dev/null 2>&1 || true
