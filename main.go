@@ -203,6 +203,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 	)
 	monitor.Check(ctx)
 	go monitor.Run(ctx)
+	s.countStored(ctx)
 
 	// HTTP: /api/health and /metrics
 	if apiAddr != "" {
@@ -274,6 +275,25 @@ type scraper struct {
 	mu         sync.Mutex
 	lastOK     time.Time // last successful scrape
 	lastErr    error     // why the last scrape failed, nil if it didn't
+
+	// counted is set once goneko_releases_stored has the collection's size;
+	// from then on it's kept up to date by adding each new release.
+	counted bool
+}
+
+// countStored sets goneko_releases_stored to the number of stored releases,
+// if that hasn't been done yet. Each new release then adds one.
+func (s *scraper) countStored(ctx context.Context) {
+	if s.counted {
+		return
+	}
+	n, err := s.db.Count(ctx)
+	if err != nil {
+		s.log.Warn().Err(err).Msg("couldn't count stored releases, will try again next scrape")
+		return
+	}
+	metrics.ReleasesStored.Set(float64(n))
+	s.counted = true
 }
 
 // loop waits scrapeInterval, scrapes, and repeats. The wait always happens
@@ -361,6 +381,7 @@ func (s *scraper) health(context.Context) error {
 // turns that off (handy in development).
 func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 	announce := true
+	s.countStored(ctx)
 	empty, err := s.db.IsEmpty(ctx)
 	wasEmpty := err == nil && empty
 	if err != nil {
@@ -389,6 +410,9 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 			continue
 		}
 		newCount++
+		if s.counted {
+			metrics.ReleasesStored.Inc()
+		}
 		metrics.NewReleases.WithLabelValues(r.Category, r.Kind()).Inc()
 		if !announce {
 			s.log.Debug().Int64("id", r.ID).Str("title", r.Title).Msg("new release saved without announcing")
@@ -411,9 +435,6 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 		// releases came out since the last scrape and some were never seen.
 		metrics.PagesAllNew.Inc()
 		s.log.Warn().Int("new", newCount).Msg("every release on the page was new: releases since the last scrape were probably missed")
-	}
-	if n, err := s.db.Count(ctx); err == nil {
-		metrics.ReleasesStored.Set(float64(n))
 	}
 	s.log.Info().Int("count", len(releases)).Int("new", newCount).Int("announced", announced).
 		Msg("finished processing nyaa list")

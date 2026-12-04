@@ -153,7 +153,7 @@ scrape_configs:
 | `goneko_releases_new_total{category,kind}` | counter | New releases by nyaa category and kind (`trusted`, `remake`, `batch`, `normal`) |
 | `goneko_release_detect_delay_seconds` | histogram | From a release's publish time on nyaa to goneko seeing it |
 | `goneko_scrape_pages_all_new_total` | counter | Scrapes where every release was new, so some in between were probably missed |
-| `goneko_releases_stored` | gauge | Releases in MongoDB |
+| `goneko_releases_stored` | gauge | Releases in MongoDB: counted at startup, then +1 per new release |
 | `goneko_announcements_rejected_total` | counter | Releases not announced because the line wouldn't match autobrr's pattern |
 | `goneko_announcements_misparsed_total` | counter | Announcements sent that autobrr will split wrongly |
 | `goneko_irc_connected` | gauge | 1 while connected to IRC |
