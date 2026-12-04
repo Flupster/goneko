@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,4 +241,31 @@ func TestReleaseKind(t *testing.T) {
 	assert.Equal(t, KindRemake, Release{Remake: true}.Kind())
 	assert.Equal(t, KindBatch, Release{Batch: true}.Kind())
 	assert.Equal(t, KindNormal, Release{}.Kind())
+}
+
+func TestFetchList_StopsReadingAHugeResponse(t *testing.T) {
+	var written atomic.Int64
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		n, _ := w.Write([]byte(samplePage(sampleRows)))
+		written.Add(int64(n))
+		junk := []byte(strings.Repeat("x", 1<<20))
+		for range 50 { // 50MB more
+			n, err := w.Write(junk)
+			written.Add(int64(n))
+			if err != nil {
+				return // the client hung up
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(zerolog.Nop(), "test")
+	c.BaseURL = srv.URL
+	rs, err := c.FetchList(context.Background(), 0)
+	require.NoError(t, err)
+	assert.Len(t, rs, 3, "parses what it read")
+	<-done
+	assert.Less(t, written.Load(), int64(30<<20), "stopped reading near maxPageSize, not at the end")
 }

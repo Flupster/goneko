@@ -4,6 +4,7 @@ package nyaa
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -17,6 +18,9 @@ import (
 )
 
 const BaseURL = "https://nyaa.si"
+
+// maxPageSize caps how much of a response is read.
+const maxPageSize = 10 << 20
 
 // Release is a single torrent row from the nyaa listing.
 type Release struct {
@@ -101,7 +105,8 @@ func (c *Client) FetchList(ctx context.Context, page int) ([]Release, error) {
 		return nil, fmt.Errorf("GET %s: status %d", url, res.StatusCode)
 	}
 
-	doc, err := goquery.NewDocumentFromReader(res.Body)
+	// The page is ~120KB; anything near this cap isn't nyaa's listing.
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(res.Body, maxPageSize))
 	if err != nil {
 		return nil, fmt.Errorf("parse html: %w", err)
 	}

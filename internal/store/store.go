@@ -23,6 +23,12 @@ type Store struct {
 	log      zerolog.Logger
 }
 
+// opTimeout bounds every operation, server selection included, so a dead
+// Mongo fails fast instead of holding up the scrape loop (the driver would
+// otherwise wait 30s to select a server, per call). timeoutMS in
+// MONGO_CONNECT overrides it.
+const opTimeout = 10 * time.Second
+
 func Connect(ctx context.Context, uri string, log zerolog.Logger) (*Store, error) {
 	cs, err := connstring.ParseAndValidate(uri)
 	if err != nil {
@@ -33,13 +39,14 @@ func Connect(ctx context.Context, uri string, log zerolog.Logger) (*Store, error
 		dbName = "neko"
 	}
 
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	client, err := mongo.Connect(options.Client().SetTimeout(opTimeout).ApplyURI(uri))
 	if err != nil {
 		return nil, err
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := client.Ping(pingCtx, nil); err != nil {
+		_ = client.Disconnect(context.Background())
 		return nil, fmt.Errorf("ping mongo: %w", err)
 	}
 
