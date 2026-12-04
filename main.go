@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 
 	"goneko/internal/announce"
 	"goneko/internal/api"
+	"goneko/internal/health"
 	"goneko/internal/nyaa"
 	"goneko/internal/store"
 )
@@ -68,15 +71,31 @@ func fullVersion() string {
 // request after that. nyaa bans clients that hit it too often — don't lower it.
 const scrapeInterval = 30 * time.Second
 
+// Health thresholds. The checks run every healthInterval; Docker's
+// HEALTHCHECK (see the Dockerfile) reads the result through /api/health.
+const (
+	healthInterval = 30 * time.Second
+	// No successful scrape for this long (10 attempts) is unhealthy.
+	scrapeStaleAfter = 5 * time.Minute
+	// Disconnected from IRC for this long is unhealthy. Reconnects normally
+	// take seconds; this leaves room for a server restart.
+	ircDownAfter = 3 * time.Minute
+)
+
 func main() {
 	apiAddr := flag.String("api-addr", ":9050", "HTTP API listen address (empty to disable)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	healthcheck := flag.Bool("healthcheck", false,
+		"ask the running goneko's /api/health (at --api-addr) whether it's healthy; exits 0 if so (Docker's HEALTHCHECK)")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("goneko", fullVersion())
 		return
+	}
+	if *healthcheck {
+		os.Exit(runHealthcheck(*apiAddr, os.Stdout))
 	}
 
 	level := zerolog.InfoLevel
@@ -163,12 +182,31 @@ func run(log zerolog.Logger, apiAddr string) error {
 		mainLog.Info().Msg("ANNOUNCE_ON_EMPTY_DB is on: with an empty database, every release on the page will be announced")
 	}
 
+	scrapeLog := log.With().Str("component", "scraper").Logger()
+	s := &scraper{log: scrapeLog, db: db, ann: announcer, announceOnEmptyDB: announceOnEmptyDB,
+		started: time.Now(), staleAfter: scrapeStaleAfter}
+
+	// Health: logs a warning when a check starts failing, and feeds
+	// /api/health. Checked once now so there's a report from the start.
+	monitor := health.NewMonitor(log.With().Str("component", "health").Logger(), healthInterval,
+		health.Check{Name: "scrape", Run: s.health},
+		health.Check{Name: "irc", Run: func(context.Context) error {
+			if d := bot.DisconnectedFor(); d > ircDownAfter {
+				return fmt.Errorf("disconnected from IRC for %s", d.Round(time.Second))
+			}
+			return nil
+		}},
+		health.Check{Name: "mongo", Run: db.Ping},
+	)
+	monitor.Check(ctx)
+	go monitor.Run(ctx)
+
 	// HTTP API
 	if apiAddr != "" {
 		apiLog := log.With().Str("component", "api").Logger()
 		srv := &http.Server{
 			Addr:              apiAddr,
-			Handler:           (&api.Server{Store: db, Log: apiLog}).Handler(),
+			Handler:           (&api.Server{Store: db, Health: monitor, Log: apiLog}).Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
@@ -185,8 +223,6 @@ func run(log zerolog.Logger, apiAddr string) error {
 		}()
 	}
 
-	scrapeLog := log.With().Str("component", "scraper").Logger()
-	s := &scraper{log: scrapeLog, db: db, ann: announcer, announceOnEmptyDB: announceOnEmptyDB}
 	s.loop(ctx, nyaa.NewClient(scrapeLog, fullVersion()))
 
 	mainLog.Info().Msg("shutting down")
@@ -212,6 +248,11 @@ type releaseAnnouncer interface {
 	Release(r nyaa.Release) error
 }
 
+// pageFetcher fetches a page of the nyaa listing (*nyaa.Client).
+type pageFetcher interface {
+	FetchList(ctx context.Context, page int) ([]nyaa.Release, error)
+}
+
 type scraper struct {
 	log zerolog.Logger
 	db  releaseStore
@@ -221,12 +262,20 @@ type scraper struct {
 	// means a first run or lost data, and announcing would flood the channel
 	// with the whole page.
 	announceOnEmptyDB bool
+
+	// For the health check: scraping is unhealthy once there's been no
+	// successful scrape for staleAfter (counting from started).
+	started    time.Time
+	staleAfter time.Duration
+	mu         sync.Mutex
+	lastOK     time.Time // last successful scrape
+	lastErr    error     // why the last scrape failed, nil if it didn't
 }
 
 // loop waits scrapeInterval, scrapes, and repeats. The wait always happens
 // before each request (including the first), and errors don't trigger
 // retries, so requests are never closer than scrapeInterval apart.
-func (s *scraper) loop(ctx context.Context, client *nyaa.Client) {
+func (s *scraper) loop(ctx context.Context, client pageFetcher) {
 	for {
 		s.log.Debug().Dur("wait", scrapeInterval).Msg("waiting before next scrape")
 		select {
@@ -234,15 +283,62 @@ func (s *scraper) loop(ctx context.Context, client *nyaa.Client) {
 			return
 		case <-time.After(scrapeInterval):
 		}
-
-		s.log.Info().Msg("scraping nyaa list")
-		releases, err := client.FetchList(ctx, 0)
-		if err != nil {
-			s.log.Error().Err(err).Msg("scrape failed")
-			continue
-		}
-		s.process(ctx, releases)
+		s.scrape(ctx, client)
 	}
+}
+
+// scrape fetches the front page and processes it, recording the outcome
+// for the health check.
+func (s *scraper) scrape(ctx context.Context, client pageFetcher) {
+	s.log.Info().Msg("scraping nyaa list")
+	releases, err := client.FetchList(ctx, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return // shutting down
+		}
+		s.log.Error().Err(err).Msg("scrape failed")
+		s.record(err)
+		return
+	}
+	if len(releases) == 0 {
+		// The front page always lists ~75 releases, so an empty parse means
+		// nyaa sent something else (an error or block page) or its layout
+		// changed and the parser no longer matches.
+		err := errors.New("nyaa page had no releases: blocked, or the page layout changed?")
+		s.log.Warn().Msg(err.Error())
+		s.record(err)
+		return
+	}
+	s.record(nil)
+	s.process(ctx, releases)
+}
+
+func (s *scraper) record(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastErr = err
+	if err == nil {
+		s.lastOK = time.Now()
+	}
+}
+
+// health is the "scrape" health check: failing once there's been no
+// successful scrape for staleAfter.
+func (s *scraper) health(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last, what := s.lastOK, "no successful scrape"
+	if last.IsZero() {
+		last, what = s.started, "no successful scrape since startup"
+	}
+	since := time.Since(last)
+	if since <= s.staleAfter {
+		return nil
+	}
+	if s.lastErr != nil {
+		return fmt.Errorf("%s for %s (last error: %v)", what, since.Round(time.Second), s.lastErr)
+	}
+	return fmt.Errorf("%s for %s", what, since.Round(time.Second))
 }
 
 // process stores a scraped page and announces the releases that are new.
@@ -294,6 +390,37 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 	}
 	s.log.Info().Int("count", len(releases)).Int("new", newCount).Int("announced", announced).
 		Msg("finished processing nyaa list")
+}
+
+// runHealthcheck asks a running goneko's /api/health whether it's healthy,
+// prints the report, and returns the exit code: 0 if healthy, 1 if not.
+// apiAddr is the --api-addr it listens on; a missing or wildcard host
+// means this machine (inside its container, for Docker's HEALTHCHECK).
+func runHealthcheck(apiAddr string, out io.Writer) int {
+	if apiAddr == "" {
+		fmt.Fprintln(out, "the API is disabled (--api-addr is empty), so there's no health endpoint")
+		return 1
+	}
+	host, port, err := net.SplitHostPort(apiAddr)
+	if err != nil {
+		fmt.Fprintf(out, "bad --api-addr %q: %v\n", apiAddr, err)
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	url := "http://" + net.JoinHostPort(host, port) + "/api/health"
+	res, err := (&http.Client{Timeout: 5 * time.Second}).Get(url)
+	if err != nil {
+		fmt.Fprintf(out, "GET %s: %v\n", url, err)
+		return 1
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(out, res.Body)
+	if res.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
 }
 
 // newLogger writes human-readable output to a terminal and JSON otherwise

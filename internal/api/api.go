@@ -12,6 +12,7 @@ import (
 	"github.com/rs/cors"
 	"github.com/rs/zerolog"
 
+	"goneko/internal/health"
 	"goneko/internal/nyaa"
 )
 
@@ -24,9 +25,15 @@ type Releases interface {
 	Get(ctx context.Context, id int64) (*nyaa.Release, error)
 }
 
+// HealthReporter gives the latest health report (*health.Monitor).
+type HealthReporter interface {
+	Report() health.Report
+}
+
 type Server struct {
-	Store Releases
-	Log   zerolog.Logger
+	Store  Releases
+	Health HealthReporter // optional: without it there's no /api/health
+	Log    zerolog.Logger
 }
 
 func (s *Server) Handler() http.Handler {
@@ -42,7 +49,19 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/", s.latest)
 		r.Get("/{id}", s.release)
 	})
+	if s.Health != nil {
+		r.Get("/api/health", s.health)
+	}
 	return r
+}
+
+// GET /api/health — the latest health report: 200 if healthy, 503 if not.
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	rep := s.Health.Report()
+	if !rep.Healthy {
+		render.Status(r, http.StatusServiceUnavailable)
+	}
+	render.JSON(w, r, rep)
 }
 
 // GET /api/release — the newest releases, highest id first.

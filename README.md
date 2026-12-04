@@ -34,6 +34,9 @@ HTTP API.
   connect and keeps checking: after a kick it rejoins (waiting longer if
   kicks keep coming), and any channel it's missing gets rejoined within 30
   seconds.
+- **Health checks.** It warns in the log when scraping keeps failing (or
+  nyaa's page stops parsing), IRC stays down, or Mongo stops answering, and
+  the Docker container turns unhealthy (see [Health](#health)).
 - **HTTP API** with the latest releases and single-release lookups.
 - **Single static binary**, or Docker.
 
@@ -79,6 +82,9 @@ scripts/build.sh                 # Linux, macOS and Windows binaries in dist/
   (passwords masked)
 - `--api-addr`: HTTP API address, default `:9050`; empty disables the API
 - `--version`: print the version (it's also logged on startup)
+- `--healthcheck`: ask the running bot's `/api/health` (at `--api-addr`)
+  whether it's healthy; exits 0 if so. The Docker image's `HEALTHCHECK` uses
+  it
 
 ## Configuration
 
@@ -102,8 +108,34 @@ Read from environment variables or a `.env` file in the working directory
 |---|---|
 | `GET /api/release` | The newest 100 releases, newest first |
 | `GET /api/release/{id}` | One release by its nyaa id |
+| `GET /api/health` | The health report: `200` if healthy, `503` if not |
 
 Errors are JSON: `{"error": "release not found"}`.
+
+### Health
+
+Every 30 seconds the bot checks:
+
+| Check | Fails when |
+|---|---|
+| `scrape` | No successful scrape for 5 minutes (a nyaa page with no releases counts as a failure: it's blocked, or the layout changed) |
+| `irc` | Disconnected from IRC for 3 minutes |
+| `mongo` | MongoDB doesn't answer a ping |
+
+A check that starts failing is logged as a warning (`"health check failing"`,
+with the reason), and again at info when it recovers. `GET /api/health` returns
+the latest result:
+
+```json
+{"healthy":false,"checked":"2026-12-04T05:33:48Z","checks":{"irc":{"ok":true},"mongo":{"ok":false,"error":"server selection error: ..."},"scrape":{"ok":true}}}
+```
+
+The Docker image's `HEALTHCHECK` runs `goneko --healthcheck` every 30
+seconds, so `docker ps` shows the container as unhealthy after three failed
+checks in a row. It assumes the default `--api-addr` (`:9050`); if you change
+that, override the healthcheck too. Docker doesn't restart unhealthy
+containers by itself: point your monitoring (or something like autoheal) at
+it.
 
 ## Development
 

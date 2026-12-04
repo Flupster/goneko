@@ -25,4 +25,11 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/goneko /goneko
 EXPOSE 9050
+# Unhealthy after 3 failed checks in a row: scraping has failed for 5
+# minutes, IRC has been down for 3, or Mongo doesn't answer (see
+# /api/health). There's no shell or curl here, so goneko asks itself. It
+# assumes the default --api-addr (:9050): change that and override the
+# healthcheck too.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["/goneko", "--healthcheck"]
 ENTRYPOINT ["/goneko"]

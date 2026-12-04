@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
@@ -105,4 +109,108 @@ func TestProcess_AnnouncesIfEmptyCheckFails(t *testing.T) {
 
 	assert.Equal(t, []int64{2}, ann.ids, "can't tell, so behave normally")
 	assert.Contains(t, logs.String(), "couldn't check whether the database is empty")
+}
+
+// fakeFetcher returns a fixed page or error.
+type fakeFetcher struct {
+	releases []nyaa.Release
+	err      error
+}
+
+func (f *fakeFetcher) FetchList(context.Context, int) ([]nyaa.Release, error) {
+	return f.releases, f.err
+}
+
+// newHealthScraper returns a scraper that has gone without a successful
+// scrape for longer than staleAfter since it started.
+func newHealthScraper() (*scraper, *fakeAnnouncer, *bytes.Buffer) {
+	s, ann, logs := newTestScraper(newFakeDB(1), false)
+	s.staleAfter = time.Minute
+	s.started = time.Now().Add(-2 * time.Minute)
+	return s, ann, logs
+}
+
+func TestHealth_HealthyAtStartup(t *testing.T) {
+	s, _, _ := newTestScraper(newFakeDB(), false)
+	s.staleAfter, s.started = time.Minute, time.Now()
+	assert.NoError(t, s.health(context.Background()), "the first scrape hasn't had a chance yet")
+}
+
+func TestHealth_FailingScrapes(t *testing.T) {
+	s, _, logs := newHealthScraper()
+	ctx := context.Background()
+
+	s.scrape(ctx, &fakeFetcher{err: errors.New("GET https://nyaa.si/?p=0: status 429")})
+	err := s.health(ctx)
+	assert.ErrorContains(t, err, "no successful scrape since startup for 2m0s")
+	assert.ErrorContains(t, err, "last error: GET https://nyaa.si/?p=0: status 429")
+	assert.Contains(t, logs.String(), "scrape failed")
+
+	s.scrape(ctx, &fakeFetcher{releases: page(1, 2)})
+	assert.NoError(t, s.health(ctx), "healthy again after a good scrape")
+
+	// Stale again later, mentioning the last good scrape rather than startup.
+	s.lastOK = time.Now().Add(-90 * time.Second)
+	s.scrape(ctx, &fakeFetcher{err: errors.New("timeout")})
+	assert.ErrorContains(t, s.health(ctx), "no successful scrape for 1m30s (last error: timeout)")
+}
+
+func TestScrape_EmptyPageIsAFailure(t *testing.T) {
+	s, ann, logs := newHealthScraper()
+	ctx := context.Background()
+
+	s.scrape(ctx, &fakeFetcher{releases: nil})
+
+	assert.Empty(t, ann.ids)
+	assert.Contains(t, logs.String(), `"level":"warn","message":"nyaa page had no releases: blocked, or the page layout changed?"`)
+	assert.ErrorContains(t, s.health(ctx), "nyaa page had no releases")
+}
+
+func TestScrape_ProcessesAGoodPage(t *testing.T) {
+	s, ann, _ := newHealthScraper()
+	s.scrape(context.Background(), &fakeFetcher{releases: page(1, 2, 3)})
+	assert.Equal(t, []int64{2, 3}, ann.ids)
+	assert.NoError(t, s.health(context.Background()))
+}
+
+func TestScrape_ShutdownIsNotAFailure(t *testing.T) {
+	s, _, logs := newTestScraper(newFakeDB(), false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.scrape(ctx, &fakeFetcher{err: context.Canceled})
+	assert.NotContains(t, logs.String(), "scrape failed")
+	assert.Nil(t, s.lastErr)
+}
+
+func TestRunHealthcheck(t *testing.T) {
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/health", r.URL.Path)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"healthy":true}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	_, port, _ := strings.Cut(addr, ":")
+
+	var out bytes.Buffer
+	assert.Equal(t, 0, runHealthcheck(addr, &out))
+	assert.Contains(t, out.String(), `{"healthy":true}`)
+	assert.Equal(t, 0, runHealthcheck(":"+port, &out), "no host means this machine")
+
+	status = http.StatusServiceUnavailable
+	assert.Equal(t, 1, runHealthcheck(addr, &out))
+}
+
+func TestRunHealthcheck_Unreachable(t *testing.T) {
+	var out bytes.Buffer
+	assert.Equal(t, 1, runHealthcheck("", &out))
+	assert.Contains(t, out.String(), "the API is disabled")
+
+	srv := httptest.NewServer(http.NotFoundHandler())
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	srv.Close() // nothing listening any more
+	out.Reset()
+	assert.Equal(t, 1, runHealthcheck(addr, &out))
+	assert.Contains(t, out.String(), "GET http://"+addr+"/api/health")
 }

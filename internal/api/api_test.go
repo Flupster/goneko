@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"goneko/internal/health"
 	"goneko/internal/nyaa"
 )
 
@@ -131,4 +132,32 @@ func TestCORS(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 	assert.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
 	assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), http.MethodGet)
+}
+
+type fakeHealth struct{ report health.Report }
+
+func (f fakeHealth) Report() health.Report { return f.report }
+
+func getHealth(h HealthReporter) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	(&Server{Store: &fakeStore{}, Health: h, Log: zerolog.Nop()}).Handler().
+		ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	return rec
+}
+
+func TestHealth(t *testing.T) {
+	healthy := health.Report{Healthy: true, Checks: map[string]health.Result{"mongo": {OK: true}}}
+	rec := getHealth(fakeHealth{healthy})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var got health.Report
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Equal(t, healthy, got)
+
+	rec = getHealth(fakeHealth{health.Report{Checks: map[string]health.Result{"irc": {Error: "disconnected"}}}})
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "Docker's healthcheck goes by the status")
+	assert.Contains(t, rec.Body.String(), `"irc":{"ok":false,"error":"disconnected"}`)
+}
+
+func TestHealth_OnlyWithAMonitor(t *testing.T) {
+	assert.Equal(t, http.StatusNotFound, get(&fakeStore{}, "/api/health").Code)
 }
