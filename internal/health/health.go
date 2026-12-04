@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"goneko/internal/metrics"
 )
 
 // Check is one named thing that has to work: it returns nil while healthy.
@@ -88,6 +90,7 @@ func (m *Monitor) Check(ctx context.Context) Report {
 	defer m.mu.Unlock()
 	for _, c := range m.checks {
 		res := r.Checks[c.Name]
+		metrics.HealthCheck.WithLabelValues(c.Name).Set(boolFloat(res.OK))
 		switch {
 		case !res.OK && !m.failed[c.Name]:
 			m.log.Warn().Str("check", c.Name).Str("error", res.Error).Msg("health check failing")
@@ -96,8 +99,16 @@ func (m *Monitor) Check(ctx context.Context) Report {
 		}
 		m.failed[c.Name] = !res.OK
 	}
+	metrics.Healthy.Set(boolFloat(r.Healthy))
 	m.report = r
 	return r
+}
+
+func boolFloat(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // Report returns the latest report. Before the first Check it's unhealthy,

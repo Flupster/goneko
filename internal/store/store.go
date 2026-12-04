@@ -13,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/connstring"
 
+	"goneko/internal/metrics"
 	"goneko/internal/nyaa"
 )
 
@@ -62,7 +63,29 @@ func (s *Store) ensureIndexes(ctx context.Context) {
 func (s *Store) Close(ctx context.Context) error { return s.client.Disconnect(ctx) }
 
 // Ping checks that Mongo is reachable (for the health check).
-func (s *Store) Ping(ctx context.Context) error { return s.client.Ping(ctx, nil) }
+func (s *Store) Ping(ctx context.Context) error {
+	start := time.Now()
+	err := s.client.Ping(ctx, nil)
+	observe("ping", start, err)
+	return err
+}
+
+// Count estimates how many releases are stored (from collection metadata,
+// so it's cheap).
+func (s *Store) Count(ctx context.Context) (int64, error) {
+	start := time.Now()
+	n, err := s.releases.EstimatedDocumentCount(ctx)
+	observe("count", start, err)
+	return n, err
+}
+
+// observe records an operation's latency, and its failure if it failed.
+func observe(op string, start time.Time, err error) {
+	metrics.MongoDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
+	if err != nil {
+		metrics.MongoErrors.WithLabelValues(op).Inc()
+	}
+}
 
 // Upsert inserts or updates a release and reports whether it was new.
 func (s *Store) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
@@ -77,7 +100,9 @@ func (s *Store) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
 		},
 		"$setOnInsert": bson.M{"createdAt": now},
 	}
+	start := time.Now()
 	res, err := s.releases.UpdateOne(ctx, bson.M{"id": r.ID}, update, options.UpdateOne().SetUpsert(true))
+	observe("upsert", start, err)
 	if err != nil {
 		return false, err
 	}
@@ -87,9 +112,12 @@ func (s *Store) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
 // IsEmpty reports whether no releases are stored at all, e.g. on the very
 // first run or after the database lost its data.
 func (s *Store) IsEmpty(ctx context.Context) (bool, error) {
+	start := time.Now()
 	err := s.releases.FindOne(ctx, bson.M{}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
 	if errors.Is(err, mongo.ErrNoDocuments) {
+		observe("is_empty", start, nil)
 		return true, nil
 	}
+	observe("is_empty", start, err)
 	return false, err
 }

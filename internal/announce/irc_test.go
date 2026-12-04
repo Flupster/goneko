@@ -10,9 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"goneko/internal/metrics"
 )
 
 type line struct {
@@ -189,6 +194,9 @@ func collect(t *testing.T, ctx context.Context, lines <-chan line, done func([]l
 func TestIRC_JoinsAndRateLimitsMessages(t *testing.T) {
 	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
 	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Password: "pass", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
+	sent := testutil.ToFloat64(metrics.IRCSent.WithLabelValues("#nyaannounce"))
+	connects := testutil.ToFloat64(metrics.IRCConnects)
+	delays := histogramCount(t, metrics.IRCSendDelay)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -228,6 +236,21 @@ func TestIRC_JoinsAndRateLimitsMessages(t *testing.T) {
 	const minGap = sendInterval - 50*time.Millisecond
 	assert.GreaterOrEqual(t, msgs[1].at.Sub(msgs[0].at), minGap)
 	assert.GreaterOrEqual(t, msgs[2].at.Sub(msgs[1].at), minGap)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(metrics.IRCSent.WithLabelValues("#nyaannounce"))-sent == 3
+	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.IRCConnects)-connects)
+	assert.Equal(t, uint64(3), histogramCount(t, metrics.IRCSendDelay)-delays)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.IRCChannelJoined.WithLabelValues("#nyaannounce")))
+}
+
+// histogramCount is how many observations h has had.
+func histogramCount(t *testing.T, h prometheus.Histogram) uint64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, h.Write(&m))
+	return m.GetHistogram().GetSampleCount()
 }
 
 // recoverySteps collects the NickServ commands and the NICK change the bot
@@ -503,6 +526,7 @@ func TestIRC_ShutdownGivesUpOnBacklogAfterFlushTimeout(t *testing.T) {
 	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}},
 		zerolog.New(&logs))
 	irc.flushTimeout = 1500 * time.Millisecond
+	dropped := testutil.ToFloat64(metrics.IRCDropped.WithLabelValues("shutdown"))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -527,6 +551,7 @@ func TestIRC_ShutdownGivesUpOnBacklogAfterFlushTimeout(t *testing.T) {
 	assert.Equal(t, []string{"1", "2"}, msgs)
 	assert.Less(t, time.Since(start), 3*time.Second, "should QUIT soon after the flush timeout")
 	assert.Contains(t, logs.String(), `"dropped":3`)
+	assert.Equal(t, 3.0, testutil.ToFloat64(metrics.IRCDropped.WithLabelValues("shutdown"))-dropped)
 }
 
 func TestIRC_DisconnectedFor(t *testing.T) {
@@ -564,10 +589,13 @@ func TestIRC_DisconnectedFor_CountsFromTheDrop(t *testing.T) {
 
 func TestIRCSay_DropsWhenQueueFull(t *testing.T) {
 	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
+	dropped := testutil.ToFloat64(metrics.IRCDropped.WithLabelValues("queue_full"))
 	for range sendQueueSize + 10 {
 		irc.Say("#nyaannounce", "hi")
 	}
 	assert.Len(t, irc.queue, sendQueueSize, "Say must never block, even with nothing draining the queue")
+	assert.Equal(t, sendQueueSize, irc.QueueLen())
+	assert.Equal(t, 10.0, testutil.ToFloat64(metrics.IRCDropped.WithLabelValues("queue_full"))-dropped)
 }
 
 func TestIRC_LogsChanServNotices(t *testing.T) {
@@ -586,6 +614,7 @@ func TestIRC_LogsChanServNotices(t *testing.T) {
 
 func TestIRC_WarnsWhenServerRefusesMessage(t *testing.T) {
 	host, port, _ := fakeIRCServer(t, fakeServerOpts{refuseTarget: "#subsplease"})
+	refused := testutil.ToFloat64(metrics.IRCRefused.WithLabelValues("404"))
 	var logs syncBuffer
 	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#nyaannounce"}}, zerolog.New(&logs))
 
@@ -600,6 +629,7 @@ func TestIRC_WarnsWhenServerRefusesMessage(t *testing.T) {
 	assert.Contains(t, logs.String(), `"code":"404"`)
 	assert.Contains(t, logs.String(), `"target":"#subsplease"`)
 	assert.Contains(t, logs.String(), `"reason":"Cannot send to channel"`)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.IRCRefused.WithLabelValues("404"))-refused)
 }
 
 func TestIRC_DebugLogsTrafficWithoutSecrets(t *testing.T) {
@@ -696,12 +726,14 @@ func TestIRC_JoinsEveryChannel(t *testing.T) {
 func TestIRC_RejoinsAfterKick(t *testing.T) {
 	host, port, lines := fakeIRCServer(t, fakeServerOpts{kickOnFirstJoin: true})
 	irc := newChannelTestIRC(host, port, "#nyaannounce")
+	kicks := testutil.ToFloat64(metrics.IRCKicks.WithLabelValues("#nyaannounce"))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go irc.Run(ctx)
 
 	got := joins(t, ctx, lines, 2)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.IRCKicks.WithLabelValues("#nyaannounce"))-kicks)
 	assert.Equal(t, "JOIN #nyaannounce", got[1].text, "rejoined after the kick")
 	assert.GreaterOrEqual(t, got[1].at.Sub(got[0].at), irc.kickRejoinDelay-20*time.Millisecond,
 		"waited kickRejoinDelay before rejoining")

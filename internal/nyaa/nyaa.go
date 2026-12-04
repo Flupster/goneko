@@ -12,6 +12,8 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/rs/zerolog"
+
+	"goneko/internal/metrics"
 )
 
 const BaseURL = "https://nyaa.si"
@@ -34,6 +36,28 @@ type Release struct {
 	// Set by the store (first seen / last updated), not by the scraper.
 	CreatedAt time.Time `bson:"createdAt" json:"createdAt"`
 	UpdatedAt time.Time `bson:"updatedAt" json:"updatedAt"`
+}
+
+// Release kinds: what the row's colour on nyaa means.
+const (
+	KindTrusted = "trusted"
+	KindRemake  = "remake"
+	KindBatch   = "batch"
+	KindNormal  = "normal"
+)
+
+// Kind is the release's kind. A nyaa row only ever has one (it's the row's
+// colour), so this just picks it.
+func (r Release) Kind() string {
+	switch {
+	case r.Trusted:
+		return KindTrusted
+	case r.Remake:
+		return KindRemake
+	case r.Batch:
+		return KindBatch
+	}
+	return KindNormal
 }
 
 type Client struct {
@@ -65,9 +89,13 @@ func (c *Client) FetchList(ctx context.Context, page int) ([]Release, error) {
 
 	res, err := c.HTTP.Do(req)
 	if err != nil {
+		if ctx.Err() == nil { // not just shutting down
+			metrics.NyaaResponses.WithLabelValues("error").Inc()
+		}
 		return nil, err
 	}
 	defer res.Body.Close()
+	metrics.NyaaResponses.WithLabelValues(strconv.Itoa(res.StatusCode)).Inc()
 
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: status %d", url, res.StatusCode)

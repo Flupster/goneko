@@ -47,3 +47,10 @@ func TestRemovedAndUnknownRoutes(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusMethodNotAllowed, do(h, http.MethodPost, "/api/health").Code)
 }
+
+func TestMetrics(t *testing.T) {
+	rec := do(fakeHealth{}, http.MethodGet, "/metrics")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "text/plain")
+	assert.Contains(t, rec.Body.String(), "go_goroutines ", "Prometheus text format, with the Go runtime metrics")
+}
