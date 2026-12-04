@@ -206,7 +206,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 		apiLog := log.With().Str("component", "api").Logger()
 		srv := &http.Server{
 			Addr:              apiAddr,
-			Handler:           (&api.Server{Health: monitor, Log: apiLog}).Handler(),
+			Handler:           (&api.Server{Health: monitor}).Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {

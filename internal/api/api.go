@@ -7,7 +7,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/render"
-	"github.com/rs/zerolog"
 
 	"goneko/internal/health"
 )
@@ -19,7 +18,6 @@ type HealthReporter interface {
 
 type Server struct {
 	Health HealthReporter
-	Log    zerolog.Logger
 }
 
 func (s *Server) Handler() http.Handler {

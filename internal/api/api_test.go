@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -19,7 +18,7 @@ func (f fakeHealth) Report() health.Report { return f.report }
 
 func do(h HealthReporter, method, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	(&Server{Health: h, Log: zerolog.Nop()}).Handler().
+	(&Server{Health: h}).Handler().
 		ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
 }
