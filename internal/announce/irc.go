@@ -2,6 +2,7 @@ package announce
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -21,7 +22,8 @@ const (
 	// network from kicking us when a scrape finds lots of new releases.
 	sendInterval = time.Second
 	// Outgoing messages waiting to be sent. A busy scrape is ~75 releases plus
-	// a few #subsplease lines, so this has plenty of headroom.
+	// a few #subsplease lines, so this has plenty of headroom, and it holds
+	// the announcements from a long time disconnected.
 	sendQueueSize = 512
 )
 
@@ -57,6 +59,10 @@ type IRC struct {
 	kickRejoinDelay      time.Duration // wait after a kick before rejoining
 	kickMaxDelay         time.Duration // longest wait, after repeated kicks
 	kickMemory           time.Duration // kicks further apart than this start over
+
+	// Sending; shortened in tests.
+	reconnectPoll time.Duration // how often a held message checks whether we're back
+	flushTimeout  time.Duration // how long shutdown spends sending what's still queued
 }
 
 func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
@@ -83,6 +89,11 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		kickRejoinDelay:      5 * time.Second,
 		kickMaxDelay:         5 * time.Minute,
 		kickMemory:           10 * time.Minute,
+
+		reconnectPoll: time.Second,
+		// main waits FlushTimeout+3s for Run to return; together they stay
+		// under Docker's default 10s stop grace period.
+		flushTimeout: FlushTimeout,
 	}
 	i.channels = newChannelKeeper(i)
 
@@ -159,6 +170,10 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 	return i
 }
 
+// FlushTimeout is how long shutdown keeps sending queued messages before it
+// quits IRC and drops the rest.
+const FlushTimeout = 5 * time.Second
+
 // Say queues a message; it's sent by the rate-limited send loop.
 func (i *IRC) Say(target, message string) {
 	select {
@@ -185,36 +200,100 @@ func (i *IRC) Run(ctx context.Context) {
 		}
 	}
 
+	sendDone := make(chan struct{})
+	go func() {
+		i.sendLoop(ctx)
+		close(sendDone)
+	}()
 	go func() {
 		<-ctx.Done()
+		// sendLoop sends what's still queued first (up to flushTimeout).
+		<-sendDone
 		i.quitting.Store(true)
 		i.conn.Quit()
 	}()
-	go i.sendLoop(ctx)
 	go i.recoverNickLoop(ctx)
 	go i.channels.loop(ctx)
 
 	i.conn.Loop()
 }
 
+// sendLoop sends queued messages, at most one per sendInterval. By the time a
+// message is queued its release is already saved as seen, so an unsent
+// message is an announcement lost for good: while we're disconnected, the
+// message waits for the reconnect instead of being dropped. On shutdown, it
+// sends what's left in the queue before returning.
 func (i *IRC) sendLoop(ctx context.Context) {
 	limiter := rate.NewLimiter(rate.Every(sendInterval), 1)
 	for {
 		var msg outgoing
 		select {
 		case <-ctx.Done():
+			i.flush(limiter, nil)
 			return
 		case msg = <-i.queue:
 		}
-		if err := limiter.Wait(ctx); err != nil {
+		if !i.deliver(ctx, limiter, msg) {
+			i.flush(limiter, &msg)
 			return
 		}
+	}
+}
+
+// deliver sends msg, waiting for a reconnect if we're disconnected, and
+// retrying if the connection drops as we send it. It returns false, with
+// msg unsent, if ctx is cancelled first.
+func (i *IRC) deliver(ctx context.Context, limiter *rate.Limiter, msg outgoing) bool {
+	held := false
+	for {
 		if !i.conn.Connected() {
-			i.log.Warn().Str("target", msg.target).Msg("irc not connected, dropping message")
+			if !held {
+				held = true
+				i.log.Warn().Str("target", msg.target).Int("queued", len(i.queue)+1).
+					Msg("irc not connected, holding messages until it reconnects")
+			}
+			if !i.sleep(ctx, i.reconnectPoll) {
+				return false
+			}
 			continue
 		}
-		if err := i.conn.Privmsg(msg.target, msg.message); err != nil {
+		if err := limiter.Wait(ctx); err != nil {
+			return false
+		}
+		err := i.conn.Privmsg(msg.target, msg.message)
+		if errors.Is(err, ircevent.ClientDisconnected) {
+			continue
+		}
+		if err != nil {
+			// Not something a retry fixes (e.g. a line too long to send).
 			i.log.Error().Err(err).Str("target", msg.target).Msg("send message")
+		} else if held {
+			i.log.Info().Str("target", msg.target).Msg("irc reconnected, sending held messages")
+		}
+		return true
+	}
+}
+
+// flush sends pending (if not nil) and then everything still queued, giving
+// up after flushTimeout or if we're disconnected.
+func (i *IRC) flush(limiter *rate.Limiter, pending *outgoing) {
+	var msgs []outgoing
+	if pending != nil {
+		msgs = append(msgs, *pending)
+	}
+	for len(i.queue) > 0 {
+		msgs = append(msgs, <-i.queue)
+	}
+	if len(msgs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), i.flushTimeout)
+	defer cancel()
+	i.log.Info().Int("queued", len(msgs)).Msg("sending queued messages before quitting")
+	for n, msg := range msgs {
+		if !i.conn.Connected() || !i.deliver(ctx, limiter, msg) {
+			i.log.Warn().Int("dropped", len(msgs)-n).Msg("couldn't send every queued message before quitting")
+			return
 		}
 	}
 }

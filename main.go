@@ -187,14 +187,16 @@ func run(log zerolog.Logger, apiAddr string) error {
 
 	scrapeLog := log.With().Str("component", "scraper").Logger()
 	s := &scraper{log: scrapeLog, db: db, ann: announcer, announceOnEmptyDB: announceOnEmptyDB}
-	s.loop(ctx, nyaa.NewClient(scrapeLog))
+	s.loop(ctx, nyaa.NewClient(scrapeLog, fullVersion()))
 
 	mainLog.Info().Msg("shutting down")
-	// Let the IRC client send QUIT and close cleanly before we exit.
+	// Let the IRC client send what's still queued (up to
+	// announce.FlushTimeout), then QUIT and close cleanly before we exit.
+	const ircQuitWait = announce.FlushTimeout + 3*time.Second
 	select {
 	case <-ircDone:
-	case <-time.After(5 * time.Second):
-		mainLog.Warn().Msg("irc didn't quit within 5s, exiting anyway")
+	case <-time.After(ircQuitWait):
+		mainLog.Warn().Dur("waited", ircQuitWait).Msg("irc didn't quit in time, exiting anyway")
 	}
 	return nil
 }

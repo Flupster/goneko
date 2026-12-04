@@ -37,16 +37,19 @@ type Release struct {
 }
 
 type Client struct {
-	HTTP    *http.Client
-	Log     zerolog.Logger
-	BaseURL string // site to scrape; overridden in tests
+	HTTP      *http.Client
+	Log       zerolog.Logger
+	BaseURL   string // site to scrape; overridden in tests
+	UserAgent string
 }
 
-func NewClient(log zerolog.Logger) *Client {
+// NewClient returns a client that identifies itself as goneko/<version>.
+func NewClient(log zerolog.Logger, version string) *Client {
 	return &Client{
-		HTTP:    &http.Client{Timeout: 30 * time.Second},
-		Log:     log,
-		BaseURL: BaseURL,
+		HTTP:      &http.Client{Timeout: 30 * time.Second},
+		Log:       log,
+		BaseURL:   BaseURL,
+		UserAgent: "goneko/" + version,
 	}
 }
 
@@ -58,7 +61,7 @@ func (c *Client) FetchList(ctx context.Context, page int) ([]Release, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "goneko/1.0")
+	req.Header.Set("User-Agent", c.UserAgent)
 
 	res, err := c.HTTP.Do(req)
 	if err != nil {

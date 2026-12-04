@@ -25,6 +25,9 @@ HTTP API.
 - **Keeps its nick.** If its nick is taken (a ghost after a reconnect, or
   someone else), it gets it back through Rizon's NickServ
   (`RECOVER`/`RELEASE`/`IDENTIFY`) and asks ChanServ for its voice again.
+- **Doesn't lose announcements.** While it's disconnected from IRC,
+  announcements wait and go out once it reconnects. On shutdown it spends up
+  to 5 seconds sending what's still queued before it quits.
 - **#subsplease mirror.** Trusted SubsPlease releases also go to
   `#subsplease`.
 - **Stays in its channels.** It joins `#nyaannounce` and `#subsplease` on
