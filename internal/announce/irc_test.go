@@ -44,10 +44,13 @@ type fakeServerOpts struct {
 	// kickOnFirstJoin makes the server kick the client right after its
 	// first successful JOIN.
 	kickOnFirstJoin bool
+	// dropAfterJoin makes the server close the first connection right after
+	// confirming its first JOIN, so the client has to reconnect.
+	dropAfterJoin bool
 }
 
-// fakeIRCServer accepts one client, completes registration, and reports every
-// line the client sends.
+// fakeIRCServer accepts clients one at a time (a reconnect is the next
+// connection), completes registration, and reports every line they send.
 func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines <-chan line) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -55,11 +58,7 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 	t.Cleanup(func() { ln.Close() })
 
 	out := make(chan line, 100)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	handle := func(conn net.Conn, first bool) {
 		defer conn.Close()
 		send := func(s string) { _, _ = conn.Write([]byte(s + "\r\n")) }
 
@@ -132,8 +131,15 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 					kicked = true
 					send(":ChanOp!u@h KICK " + channel + " " + nick + " :testing kicks")
 				}
+				if opts.dropAfterJoin && first {
+					return
+				}
 			case "PING":
 				send(":fake PONG fake " + fields[1])
+			case "QUIT":
+				// Like a real server: confirm and hang up.
+				send("ERROR :Closing link (quit)")
+				return
 			}
 		}
 		// Report read errors to the test instead of looking like the client
@@ -143,6 +149,15 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 			case out <- line{err: err, at: time.Now()}:
 			default:
 			}
+		}
+	}
+	go func() {
+		for first := true; ; first = false {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			handle(conn, first)
 		}
 	}()
 
@@ -400,6 +415,118 @@ func TestIRC_LogsNickServNoticesWithoutFormatting(t *testing.T) {
 	assert.Contains(t, logs.String(), `"notice":"You have regained control of NekoNeko now red."`)
 	assert.NotContains(t, logs.String(), `\u0002`, "bold codes should be stripped")
 	assert.NotContains(t, logs.String(), `\u001f`, "underline codes should be stripped")
+}
+
+// privmsgs collects the PRIVMSGs the client sends to target until it has n,
+// and reports whether it QUIT after them.
+func privmsgs(t *testing.T, ctx context.Context, lines <-chan line, target string, n int, wantQuit bool) (msgs []string, quit bool) {
+	t.Helper()
+	collect(t, ctx, lines, func(ls []line) bool {
+		if len(ls) > 0 {
+			switch l := ls[len(ls)-1].text; {
+			case strings.HasPrefix(l, "PRIVMSG "+target+" "):
+				msgs = append(msgs, strings.TrimPrefix(l, "PRIVMSG "+target+" "))
+			case strings.HasPrefix(l, "QUIT"):
+				quit = true
+			}
+		}
+		return len(msgs) >= n && (quit || !wantQuit)
+	})
+	return msgs, quit
+}
+
+func TestIRC_HoldsMessagesUntilReconnected(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{dropAfterJoin: true})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}},
+		zerolog.New(&logs))
+	irc.conn.ReconnectFreq = 300 * time.Millisecond
+	irc.reconnectPoll = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// The server drops us after our first JOIN; queue messages while we're
+	// waiting to reconnect.
+	collect(t, ctx, lines, func(ls []line) bool {
+		return len(ls) > 0 && ls[len(ls)-1].text == "JOIN #nyaannounce"
+	})
+	require.Eventually(t, func() bool { return !irc.conn.Connected() }, 5*time.Second, 5*time.Millisecond)
+	irc.Say("#nyaannounce", "one")
+	irc.Say("#nyaannounce", "two")
+
+	msgs, _ := privmsgs(t, ctx, lines, "#nyaannounce", 2, false)
+	assert.Equal(t, []string{"one", "two"}, msgs)
+	assert.Contains(t, logs.String(), "holding messages until it reconnects")
+	assert.NotContains(t, logs.String(), "dropping")
+}
+
+func TestIRC_SendsQueuedMessagesBeforeQuitting(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		irc.Run(ctx)
+		close(done)
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer waitCancel()
+	collect(t, waitCtx, lines, func(ls []line) bool {
+		return len(ls) > 0 && ls[len(ls)-1].text == "JOIN #nyaannounce"
+	})
+	require.Eventually(t, irc.conn.Connected, 5*time.Second, 5*time.Millisecond)
+
+	// Shut down with a backlog still queued: it's sent, then we QUIT.
+	for _, m := range []string{"one", "two", "three"} {
+		irc.Say("#nyaannounce", m)
+	}
+	cancel()
+
+	msgs, quit := privmsgs(t, waitCtx, lines, "#nyaannounce", 3, true)
+	assert.Equal(t, []string{"one", "two", "three"}, msgs)
+	assert.True(t, quit)
+	select {
+	case <-done:
+	case <-waitCtx.Done():
+		t.Fatal("Run didn't return after QUIT")
+	}
+}
+
+func TestIRC_ShutdownGivesUpOnBacklogAfterFlushTimeout(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}},
+		zerolog.New(&logs))
+	irc.flushTimeout = 1500 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go irc.Run(ctx)
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer waitCancel()
+	collect(t, waitCtx, lines, func(ls []line) bool {
+		return len(ls) > 0 && ls[len(ls)-1].text == "JOIN #nyaannounce"
+	})
+	require.Eventually(t, irc.conn.Connected, 5*time.Second, 5*time.Millisecond)
+
+	// At one message a second, 1.5s fits two of these five.
+	for _, m := range []string{"1", "2", "3", "4", "5"} {
+		irc.Say("#nyaannounce", m)
+	}
+	start := time.Now()
+	cancel()
+
+	msgs, quit := privmsgs(t, waitCtx, lines, "#nyaannounce", 0, true)
+	assert.True(t, quit)
+	assert.Equal(t, []string{"1", "2"}, msgs)
+	assert.Less(t, time.Since(start), 3*time.Second, "should QUIT soon after the flush timeout")
+	assert.Contains(t, logs.String(), `"dropped":3`)
 }
 
 func TestIRCSay_DropsWhenQueueFull(t *testing.T) {

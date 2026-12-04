@@ -195,14 +195,14 @@ func TestFetchList(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(zerolog.Nop())
+	c := NewClient(zerolog.Nop(), "v1.2.3")
 	c.BaseURL = srv.URL
 	rs, err := c.FetchList(context.Background(), 3)
 	require.NoError(t, err)
 
 	assert.Len(t, rs, 3)
 	assert.Equal(t, "/?p=3", gotPath)
-	assert.Equal(t, "goneko/1.0", gotUA)
+	assert.Equal(t, "goneko/v1.2.3", gotUA)
 }
 
 func TestFetchList_NonOK(t *testing.T) {
@@ -211,7 +211,7 @@ func TestFetchList_NonOK(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(zerolog.Nop())
+	c := NewClient(zerolog.Nop(), "test")
 	c.BaseURL = srv.URL
 	_, err := c.FetchList(context.Background(), 0)
 	assert.ErrorContains(t, err, "429")

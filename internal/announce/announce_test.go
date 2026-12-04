@@ -121,7 +121,7 @@ func TestRelease_EveryFixtureReleaseParsesInAutobrr(t *testing.T) {
 	page := testfixture.NyaaIndex(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(page) }))
 	defer srv.Close()
-	client := nyaa.NewClient(zerolog.Nop())
+	client := nyaa.NewClient(zerolog.Nop(), "test")
 	client.BaseURL = srv.URL
 	releases, err := client.FetchList(context.Background(), 0)
 	require.NoError(t, err)
