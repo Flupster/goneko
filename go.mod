@@ -8,7 +8,6 @@ require (
 	github.com/ergochat/irc-go v0.7.1-0.20260823204108-4f1eced8085d
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-chi/render v1.0.3
-	github.com/rs/cors v1.11.1
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/pflag v1.0.10
 	github.com/spf13/viper v1.21.0

@@ -93,30 +93,3 @@ func (s *Store) IsEmpty(ctx context.Context) (bool, error) {
 	}
 	return false, err
 }
-
-func (s *Store) Get(ctx context.Context, id int64) (*nyaa.Release, error) {
-	var r nyaa.Release
-	err := s.releases.FindOne(ctx, bson.M{"id": id}).Decode(&r)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &r, nil
-}
-
-// Latest returns the newest n releases. nyaa ids only ever increase, so
-// sorting by id (which has a unique index) gives newest-first.
-func (s *Store) Latest(ctx context.Context, n int64) ([]nyaa.Release, error) {
-	opts := options.Find().SetSort(bson.D{{Key: "id", Value: -1}}).SetLimit(n).SetProjection(bson.M{"_id": 0})
-	cur, err := s.releases.Find(ctx, bson.M{}, opts)
-	if err != nil {
-		return nil, err
-	}
-	out := []nyaa.Release{}
-	if err := cur.All(ctx, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}

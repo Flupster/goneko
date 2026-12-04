@@ -1,5 +1,5 @@
 // goneko scrapes nyaa.si, stores releases in MongoDB, announces new
-// releases on IRC and serves a small HTTP API — all in one process.
+// releases on IRC and serves its health over HTTP — all in one process.
 package main
 
 import (
@@ -83,7 +83,7 @@ const (
 )
 
 func main() {
-	apiAddr := flag.String("api-addr", ":9050", "HTTP API listen address (empty to disable)")
+	apiAddr := flag.String("api-addr", ":9050", "HTTP listen address for /api/health (empty to disable)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	healthcheck := flag.Bool("healthcheck", false,
@@ -206,7 +206,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 		apiLog := log.With().Str("component", "api").Logger()
 		srv := &http.Server{
 			Addr:              apiAddr,
-			Handler:           (&api.Server{Store: db, Health: monitor, Log: apiLog}).Handler(),
+			Handler:           (&api.Server{Health: monitor, Log: apiLog}).Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
