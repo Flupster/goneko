@@ -46,5 +46,12 @@ changelog:
       - "^Merge "
 
 release:
+  # Created as a draft; the release workflow publishes it once the Docker
+  # image the footer points at has been pushed.
+  draft: true
+  # A rerun replaces the draft a failed run left behind.
+  replace_existing_draft: true
+  # Tags like v1.2.0-rc1 are marked pre-release, not "Latest".
+  prerelease: auto
   footer: |
     **Docker:** `docker pull ghcr.io/flupster/goneko:{{ .Version }}` (linux/amd64, linux/arm64)

@@ -148,9 +148,14 @@ git tag v1.2.3
 git push origin v1.2.3
 ```
 
-That builds the binaries and creates the GitHub Release (GoReleaser, see
-[`.goreleaser.yaml`](.goreleaser.yaml)), then pushes the Docker image tagged
-`1.2.3`, `1.2` and `latest`.
+The tag has to be on `main`; a tag anywhere else fails the release. GitHub
+Actions builds the binaries into a draft GitHub Release (GoReleaser, see
+[`.goreleaser.yaml`](.goreleaser.yaml)) and pushes the Docker image tagged
+`1.2.3`, `1.2` and `latest`, then publishes the release once both are done.
+If a step fails, the release stays a draft: fix it and re-run the workflow.
+
+Pre-release tags like `v1.3.0-rc1` are marked as pre-releases on GitHub, and
+their image is tagged only `1.3.0-rc1`, so `latest` and `1.3` don't move.
 
 ## Contributing
 
