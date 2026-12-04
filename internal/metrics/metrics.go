@@ -103,6 +103,10 @@ var (
 		Namespace: ns, Name: "irc_channel_joined",
 		Help: "1 while the bot is in the channel, 0 if not.",
 	}, []string{"channel"})
+	IRCChannelUsers = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: ns, Name: "irc_channel_users",
+		Help: "Users in the channel (the bot included), from LIST: checked on join and every 5 minutes. Absent while the bot isn't in it.",
+	}, []string{"channel"})
 	IRCKicks = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "irc_kicks_total",
 		Help: "Times the bot was kicked, by channel.",

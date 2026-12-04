@@ -2,6 +2,8 @@ package announce
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,7 @@ type channelKeeper struct {
 	in   map[string]bool      // channel (lowercased) -> we're in it
 	wait map[string]time.Time // channel -> don't rejoin before this (after a kick)
 	kick map[string]kickState // channel -> recent kicks, for backoff
+	size map[string]int       // channel -> users at the last LIST, for logging the change
 	wake chan struct{}        // nudges the loop to check now
 }
 
@@ -39,6 +42,7 @@ func newChannelKeeper(i *IRC) *channelKeeper {
 		in:   map[string]bool{},
 		wait: map[string]time.Time{},
 		kick: map[string]kickState{},
+		size: map[string]int{},
 		wake: make(chan struct{}, 1),
 	}
 }
@@ -54,6 +58,7 @@ func (k *channelKeeper) register() {
 		if len(m.Params) > 0 && isMe(m.Nick()) {
 			k.set(m.Params[0], true)
 			log.Info().Str("channel", m.Params[0]).Msg("joined channel")
+			k.listSize(m.Params[0])
 		}
 	})
 	conn.AddCallback("PART", func(m ircmsg.Message) {
@@ -78,6 +83,17 @@ func (k *channelKeeper) register() {
 			Dur("rejoin_in", delay).Msg("kicked from channel")
 		time.AfterFunc(delay, k.nudge)
 	})
+	// RPL_LIST (322): <me> <channel> <users> :<topic>, our LIST's answer.
+	conn.AddCallback("322", func(m ircmsg.Message) {
+		if len(m.Params) < 3 {
+			return
+		}
+		users, err := strconv.Atoi(m.Params[2])
+		if err != nil {
+			return
+		}
+		k.sized(m.Params[1], users)
+	})
 	conn.AddConnectCallback(func(ircmsg.Message) {
 		// A new connection: we're in nothing until the server (or ZNC) says
 		// otherwise.
@@ -85,7 +101,7 @@ func (k *channelKeeper) register() {
 		clear(k.in)
 		k.mu.Unlock()
 		for _, ch := range k.irc.cfg.Channels {
-			metrics.IRCChannelJoined.WithLabelValues(key(ch)).Set(0)
+			k.gauge(key(ch), false)
 		}
 		// ircevent doesn't count the connection as Connected() until after
 		// its connect callbacks have run, so don't let joinMissing check.
@@ -110,6 +126,10 @@ func (k *channelKeeper) gauge(c string, in bool) {
 				v = 1
 			}
 			metrics.IRCChannelJoined.WithLabelValues(c).Set(v)
+			if !in {
+				// Stale once we're out: absent until we're back and LIST again.
+				metrics.IRCChannelUsers.DeleteLabelValues(c)
+			}
 			return
 		}
 	}
@@ -182,17 +202,70 @@ func (k *channelKeeper) join(channels []string, warn bool) {
 }
 
 // loop re-checks every channelCheckInterval, or straight away when nudged
-// (after a kick's delay, or a part).
+// (after a kick's delay, or a part), and asks for each channel's size every
+// channelSizeInterval.
 func (k *channelKeeper) loop(ctx context.Context) {
 	t := time.NewTicker(k.irc.channelCheckInterval)
 	defer t.Stop()
+	sizes := time.NewTicker(k.irc.channelSizeInterval)
+	defer sizes.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sizes.C:
+			k.listSizes()
+			continue
 		case <-t.C:
 		case <-k.wake:
 		}
 		k.joinMissing()
 	}
+}
+
+// listSizes asks the server for the size of every channel we're in.
+func (k *channelKeeper) listSizes() {
+	if !k.irc.conn.Connected() {
+		return
+	}
+	k.mu.Lock()
+	var in []string
+	for _, ch := range k.irc.cfg.Channels {
+		if k.in[key(ch)] {
+			in = append(in, ch)
+		}
+	}
+	k.mu.Unlock()
+	for _, ch := range in {
+		k.listSize(ch)
+	}
+}
+
+// listSize sends LIST for one channel; the 322 reply lands in sized. LIST
+// with a channel is a single line back, unlike NAMES, which lists every
+// nick (thousands, in a big channel).
+func (k *channelKeeper) listSize(channel string) {
+	if err := k.irc.conn.Send("LIST", channel); err != nil {
+		k.irc.log.Debug().Err(err).Str("channel", channel).Msg("list channel")
+	}
+}
+
+// sized records a channel's user count from a LIST reply, for our own
+// channels only.
+func (k *channelKeeper) sized(channel string, users int) {
+	c := key(channel)
+	if !slices.ContainsFunc(k.irc.cfg.Channels, func(ch string) bool { return key(ch) == c }) {
+		return
+	}
+	k.mu.Lock()
+	prev, seen := k.size[c]
+	k.size[c] = users
+	k.mu.Unlock()
+
+	metrics.IRCChannelUsers.WithLabelValues(c).Set(float64(users))
+	ev := k.irc.log.Info().Str("channel", channel).Int("users", users)
+	if seen {
+		ev = ev.Int("change", users-prev)
+	}
+	ev.Msg("channel size")
 }
