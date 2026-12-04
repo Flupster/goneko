@@ -2,7 +2,7 @@
 # for the local dev network. Build deps mirror plexus4's own .gitlab-ci.yml.
 
 # ---- build ----
-FROM ubuntu:24.04 AS build
+FROM ubuntu:25.10 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git gcc make m4 autoconf automake autogen libtool \
         libltdl-dev byacc flex libssl-dev libjansson-dev pkg-config \
@@ -19,7 +19,7 @@ RUN ./autogen.sh \
     && make install
 
 # ---- runtime ----
-FROM ubuntu:24.04
+FROM ubuntu:25.10
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl3t64 libltdl7 libjansson4 \
     && rm -rf /var/lib/apt/lists/* \
