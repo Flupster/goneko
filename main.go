@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -139,6 +140,16 @@ func run(log zerolog.Logger, apiAddr string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	ircCfg, err := ircConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if ircCfg.TLS == nil && ircCfg.Password+ircCfg.NickServPassword != "" && isRemote(ircCfg.Host) {
+		mainLog.Warn().Str("host", ircCfg.Host).
+			Msg("IRC passwords go to a remote host unencrypted: set IRC_TLS=true (see README)")
+	}
+	channel := ircCfg.Channels[0]
+
 	mongoURI := cfg.GetString("MONGO_CONNECT")
 	if mongoURI == "" {
 		return errors.New("MONGO_CONNECT is not set")
@@ -151,25 +162,6 @@ func run(log zerolog.Logger, apiAddr string) error {
 
 	// IRC. To try the bot without touching a real network, run it against
 	// the local Rizon-like dev network (docker-compose.dev.yml).
-	channel := cfg.GetString("IRC_CHANNEL")
-	if channel == "" {
-		channel = defaultChannel
-	}
-	ircCfg := announce.IRCConfig{
-		Host:             cfg.GetString("IRC_HOST"),
-		Port:             cfg.GetString("IRC_PORT"),
-		Nick:             cfg.GetString("IRC_NICK"),
-		Password:         cfg.GetString("IRC_PASSWORD"),
-		NickServPassword: cfg.GetString("IRC_NICKSERV_PASSWORD"),
-		// Every channel we post to: the announcements and #subsplease.
-		Channels: []string{channel, announce.SubsPleaseChannel},
-	}
-	if ircCfg.Host == "" || ircCfg.Port == "" || ircCfg.Nick == "" {
-		return errors.New("IRC_HOST, IRC_PORT and IRC_NICK must be set")
-	}
-	if _, err := strconv.ParseUint(ircCfg.Port, 10, 16); err != nil {
-		return fmt.Errorf("IRC_PORT %q is not a valid port", ircCfg.Port)
-	}
 	bot := announce.NewIRC(ircCfg, log.With().Str("component", "irc").Logger())
 	metrics.RegisterIRC(bot.Connected, bot.QueueLen)
 	// ircDone is closed once the IRC client has quit.
@@ -244,6 +236,53 @@ func run(log zerolog.Logger, apiAddr string) error {
 // maxSaveFailures is how many releases in a row may fail to save before
 // process gives up on the rest of the page.
 const maxSaveFailures = 3
+
+// ircConfig reads the IRC settings from the environment (or .env).
+func ircConfig(cfg *viper.Viper) (announce.IRCConfig, error) {
+	channel := cfg.GetString("IRC_CHANNEL")
+	if channel == "" {
+		channel = defaultChannel
+	}
+	c := announce.IRCConfig{
+		Host:             cfg.GetString("IRC_HOST"),
+		Port:             cfg.GetString("IRC_PORT"),
+		Nick:             cfg.GetString("IRC_NICK"),
+		Password:         cfg.GetString("IRC_PASSWORD"),
+		NickServPassword: cfg.GetString("IRC_NICKSERV_PASSWORD"),
+		// Every channel we post to: the announcements and #subsplease.
+		Channels: []string{channel, announce.SubsPleaseChannel},
+	}
+	if c.Host == "" || c.Port == "" || c.Nick == "" {
+		return c, errors.New("IRC_HOST, IRC_PORT and IRC_NICK must be set")
+	}
+	if _, err := strconv.ParseUint(c.Port, 10, 16); err != nil {
+		return c, fmt.Errorf("IRC_PORT %q is not a valid port", c.Port)
+	}
+
+	fingerprint := cfg.GetString("IRC_TLS_FINGERPRINT")
+	if !cfg.GetBool("IRC_TLS") {
+		if fingerprint != "" {
+			return c, errors.New("IRC_TLS_FINGERPRINT is set but IRC_TLS isn't: set IRC_TLS=true")
+		}
+		return c, nil
+	}
+	tlsCfg, err := announce.TLSConfig(c.Host, fingerprint)
+	if err != nil {
+		return c, fmt.Errorf("IRC_TLS_FINGERPRINT: %w", err)
+	}
+	c.TLS = tlsCfg
+	return c, nil
+}
+
+// isRemote reports whether host is probably another machine reached over
+// the internet: not loopback or a private address, and not a single-label
+// name like a Docker service ("plexus") or "localhost".
+func isRemote(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback() && !ip.IsPrivate()
+	}
+	return strings.Contains(host, ".")
+}
 
 // releaseStore is what the scraper needs from the database (*store.Store).
 type releaseStore interface {
