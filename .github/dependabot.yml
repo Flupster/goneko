@@ -1,0 +1,37 @@
+# Weekly dependency updates. Minor and patch bumps come grouped into one PR
+# per ecosystem; majors get their own PRs. CI (including the integration
+# tests against the dev IRC network) has to pass before anything merges.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base images: the release image, and the dev network's plexus and Anope.
+  - package-ecosystem: docker
+    directories: [/, /dev/irc/plexus, /dev/irc/anope]
+    schedule:
+      interval: weekly
+
+  # mongo, and the dev network's seed image.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # A MongoDB major upgrade needs manual steps (setFeatureCompatibilityVersion
+      # first), and people run docker-compose.yml in production.
+      - dependency-name: mongo
+        update-types: [version-update:semver-major]
