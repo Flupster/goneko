@@ -29,7 +29,7 @@ var (
 	}, []string{"result"})
 	ScrapeDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 		Namespace: ns, Name: "scrape_duration_seconds",
-		Help:    "How long fetching and parsing the nyaa page took.",
+		Help:    "How long fetching and parsing the nyaa page took, failed scrapes included.",
 		Buckets: []float64{.1, .25, .5, 1, 2, 5, 10, 30},
 	})
 	LastScrapeSuccess = promauto.NewGauge(prometheus.GaugeOpts{
@@ -49,7 +49,7 @@ var (
 
 	NewReleases = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "releases_new_total",
-		Help: "Releases seen for the first time, by nyaa category and kind (trusted, remake, batch or normal).",
+		Help: "Releases seen for the first time, by nyaa category and kind (trusted, remake, batch or normal). The first page saved into an empty database isn't counted.",
 	}, []string{"category", "kind"})
 	DetectDelay = promauto.NewHistogram(prometheus.HistogramOpts{
 		Namespace: ns, Name: "release_detect_delay_seconds",
@@ -113,7 +113,7 @@ var (
 	}, []string{"channel"})
 	IRCRefused = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "irc_refused_total",
-		Help: "Messages or joins the server refused, by numeric (401, 403, 404, 471, 473, 474, 475, 477).",
+		Help: "Messages, joins or LISTs the server refused, by numeric (401, 403, 404, 471, 473, 474, 475, 477; 263 for a LIST refused while the server is busy).",
 	}, []string{"code"})
 	IRCNickRecoveries = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "irc_nick_recoveries_total",

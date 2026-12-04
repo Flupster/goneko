@@ -146,11 +146,11 @@ scrape_configs:
 |---|---|---|
 | `goneko_build_info{version,goversion}` | gauge | Always 1; the running version |
 | `goneko_scrapes_total{result}` | counter | Scrapes by result: `ok`, `error`, `empty` (blocked, or the layout changed) |
-| `goneko_scrape_duration_seconds` | histogram | Fetching and parsing the nyaa page |
+| `goneko_scrape_duration_seconds` | histogram | Fetching and parsing the nyaa page, failed scrapes included |
 | `goneko_last_successful_scrape_timestamp_seconds` | gauge | When the last good scrape happened |
 | `goneko_scrape_releases` | gauge | Releases on the page in the last good scrape (normally 75) |
 | `goneko_nyaa_responses_total{code}` | counter | nyaa responses by HTTP status (`error` when there was no response) |
-| `goneko_releases_new_total{category,kind}` | counter | New releases by nyaa category and kind (`trusted`, `remake`, `batch`, `normal`) |
+| `goneko_releases_new_total{category,kind}` | counter | New releases by nyaa category and kind (`trusted`, `remake`, `batch`, `normal`); not the first page saved into an empty database |
 | `goneko_release_detect_delay_seconds` | histogram | From a release's publish time on nyaa to goneko seeing it |
 | `goneko_scrape_pages_all_new_total` | counter | Scrapes where every release was new, so some in between were probably missed |
 | `goneko_releases_stored` | gauge | Releases in MongoDB: counted at startup, then +1 per new release |
@@ -165,7 +165,7 @@ scrape_configs:
 | `goneko_irc_channel_joined{channel}` | gauge | 1 while the bot is in the channel |
 | `goneko_irc_channel_users{channel}` | gauge | Users in the channel, checked on join and every 5 minutes (also logged as `"channel size"`) |
 | `goneko_irc_kicks_total{channel}` | counter | Kicks |
-| `goneko_irc_refused_total{code}` | counter | Messages or joins the server refused, by numeric |
+| `goneko_irc_refused_total{code}` | counter | Messages, joins or LISTs the server refused, by numeric (`263`: LIST refused while the server was busy) |
 | `goneko_irc_nick_recoveries_total{result}` | counter | Nick recovery attempts: `ok`, `failed` |
 | `goneko_mongo_operation_duration_seconds{op}` | histogram | MongoDB latency by operation |
 | `goneko_mongo_errors_total{op}` | counter | Failed MongoDB operations |

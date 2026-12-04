@@ -56,6 +56,12 @@ type fakeServerOpts struct {
 	// channelUsers is the user count the server reports to LIST; it grows by
 	// one on every LIST.
 	channelUsers int
+	// refuseLists makes the server answer this many LISTs with 263 (busy),
+	// like plexus within pace_wait of someone's full LIST.
+	refuseLists int
+	// dropOnList makes the server close the first connection when it gets a
+	// LIST, which the client sends once it has handled its JOIN.
+	dropOnList bool
 }
 
 // fakeIRCServer accepts clients one at a time (a reconnect is the next
@@ -73,7 +79,7 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 
 		var nick string
 		gotUser, registered := false, false
-		joinsRefused, kicked, users := 0, false, opts.channelUsers
+		joinsRefused, kicked, users, listsRefused := 0, false, opts.channelUsers, 0
 		// Like a real server, only welcome the client once it has both sent
 		// USER and been given a nick it's allowed to use.
 		maybeWelcome := func() {
@@ -144,6 +150,14 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 					return
 				}
 			case "LIST":
+				if opts.dropOnList && first {
+					return
+				}
+				if listsRefused < opts.refuseLists {
+					listsRefused++
+					send(":fake 263 " + nick + " LIST :Server load is temporarily too heavy. Please wait a while and try again.")
+					break
+				}
 				if len(fields) > 1 {
 					send(":fake 321 " + nick + " Channel :Users  Name")
 					send(":fake 322 " + nick + " " + fields[1] + " " + strconv.Itoa(users) + " :[+nt] some topic")
@@ -802,10 +816,12 @@ func TestIRC_JoinsImmediatelyOnConnect(t *testing.T) {
 func TestIRC_TracksChannelSize(t *testing.T) {
 	host, port, _ := fakeIRCServer(t, fakeServerOpts{channelUsers: 41})
 	var logs syncBuffer
-	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#NyaAnnounce"}},
+	// Its own channel name: the metrics are global, and other tests' clients
+	// report #nyaannounce.
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#SizeLive"}},
 		zerolog.New(&logs))
 	irc.channelSizeInterval = 150 * time.Millisecond
-	users := func() float64 { return testutil.ToFloat64(metrics.IRCChannelUsers.WithLabelValues("#nyaannounce")) }
+	users := func() float64 { return testutil.ToFloat64(metrics.IRCChannelUsers.WithLabelValues("#sizelive")) }
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -814,7 +830,7 @@ func TestIRC_TracksChannelSize(t *testing.T) {
 	// Checked straight after joining...
 	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"users":41`) },
 		5*time.Second, 10*time.Millisecond)
-	assert.Contains(t, logs.String(), `"level":"info","channel":"#NyaAnnounce","users":41,"message":"channel size"`)
+	assert.Contains(t, logs.String(), `"level":"info","channel":"#SizeLive","users":41,"message":"channel size"`)
 	// ...then every channelSizeInterval, logging the change.
 	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"users":42,"change":1`) },
 		5*time.Second, 10*time.Millisecond)
@@ -833,4 +849,80 @@ func TestChannelKeeper_SizeOnlyForOurChannels(t *testing.T) {
 	irc.channels.set("#SizeTest", false)
 	assert.False(t, metrics.IRCChannelUsers.DeleteLabelValues("#sizetest"),
 		"no size while we're out of the channel: the series should already be gone")
+}
+
+// countLists counts the LIST commands the client sent.
+func countLists(ls []line) int {
+	n := 0
+	for _, l := range ls {
+		if strings.HasPrefix(l.text, "LIST ") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestIRC_RetriesRefusedList(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{channelUsers: 12, refuseLists: 2})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#RetryList"}},
+		zerolog.New(&logs))
+	irc.listRetryDelay = 50 * time.Millisecond
+	refused := testutil.ToFloat64(metrics.IRCRefused.WithLabelValues("263"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"users":12`) },
+		5*time.Second, 10*time.Millisecond, "the third LIST gets through")
+	assert.Equal(t, 12.0, testutil.ToFloat64(metrics.IRCChannelUsers.WithLabelValues("#retrylist")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.IRCRefused.WithLabelValues("263"))-refused)
+	assert.NotContains(t, logs.String(), "keeps refusing")
+}
+
+func TestIRC_GivesUpOnListUntilTheNextCheck(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{refuseLists: 1000})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#GiveUp"}},
+		zerolog.New(&logs))
+	irc.listRetryDelay = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	got := collect(t, ctx, lines, func(ls []line) bool { return countLists(ls) == 1+maxListRetries })
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "keeps refusing LIST") },
+		5*time.Second, 10*time.Millisecond)
+	// No more LISTs until the next round (channelSizeInterval, 5 minutes).
+	time.Sleep(200 * time.Millisecond)
+	for more := true; more; {
+		select {
+		case l := <-lines:
+			got = append(got, l)
+		default:
+			more = false
+		}
+	}
+	assert.Equal(t, 1+maxListRetries, countLists(got))
+	assert.Equal(t, 1, strings.Count(logs.String(), "keeps refusing LIST"))
+}
+
+func TestIRC_ChannelGaugesClearOnDisconnect(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{dropOnList: true})
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#DropTest"}}, zerolog.Nop())
+	irc.conn.ReconnectFreq = time.Minute // stay disconnected for the test
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// The client LISTs once it's marked the channel joined; the server
+	// hangs up on that.
+	collect(t, ctx, lines, func(ls []line) bool { return countLists(ls) == 1 })
+	require.Eventually(t, func() bool { return irc.DisconnectedFor() > 0 && !irc.Connected() }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(metrics.IRCChannelJoined.WithLabelValues("#droptest")) == 0
+	}, time.Second, 5*time.Millisecond, "not in the channel while disconnected")
 }
