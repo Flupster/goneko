@@ -31,6 +31,11 @@ updates:
     directories: [/, /dev/irc/plexus, /dev/irc/anope]
     schedule:
       interval: weekly
+    ignore:
+      # plexus stays on Ubuntu LTS releases, bumped by hand. Dependabot can't
+      # tell LTS from interim releases (it offered 25.10, already end of
+      # life, over 26.04 LTS).
+      - dependency-name: ubuntu
 
   # mongo, and the dev network's seed image.
   - package-ecosystem: docker-compose
