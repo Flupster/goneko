@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+
+	"goneko/internal/metrics"
 )
 
 func TestMonitor_ReportsEachCheck(t *testing.T) {
@@ -24,6 +27,10 @@ func TestMonitor_ReportsEachCheck(t *testing.T) {
 	assert.Equal(t, Result{OK: true}, r.Checks["good"])
 	assert.Equal(t, Result{Error: "broken"}, r.Checks["bad"])
 	assert.Equal(t, r, m.Report())
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.HealthCheck.WithLabelValues("good")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(metrics.HealthCheck.WithLabelValues("bad")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(metrics.Healthy))
 }
 
 func TestMonitor_HealthyWhenEveryCheckPasses(t *testing.T) {

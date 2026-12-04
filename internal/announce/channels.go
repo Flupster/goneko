@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/ergochat/irc-go/ircmsg"
+
+	"goneko/internal/metrics"
 )
 
 // channelKeeper keeps the bot in every channel in IRCConfig.Channels. It
@@ -29,6 +31,9 @@ type kickState struct {
 }
 
 func newChannelKeeper(i *IRC) *channelKeeper {
+	for _, ch := range i.cfg.Channels {
+		metrics.IRCChannelJoined.WithLabelValues(key(ch)).Set(0)
+	}
 	return &channelKeeper{
 		irc:  i,
 		in:   map[string]bool{},
@@ -67,6 +72,7 @@ func (k *channelKeeper) register() {
 		if len(m.Params) > 2 {
 			reason = m.Params[2]
 		}
+		metrics.IRCKicks.WithLabelValues(key(channel)).Inc()
 		delay := k.kicked(channel)
 		log.Warn().Str("channel", channel).Str("by", m.Nick()).Str("reason", reason).
 			Dur("rejoin_in", delay).Msg("kicked from channel")
@@ -78,6 +84,9 @@ func (k *channelKeeper) register() {
 		k.mu.Lock()
 		clear(k.in)
 		k.mu.Unlock()
+		for _, ch := range k.irc.cfg.Channels {
+			metrics.IRCChannelJoined.WithLabelValues(key(ch)).Set(0)
+		}
 		// ircevent doesn't count the connection as Connected() until after
 		// its connect callbacks have run, so don't let joinMissing check.
 		k.join(k.missing(), false)
@@ -88,6 +97,22 @@ func (k *channelKeeper) set(channel string, in bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.in[key(channel)] = in
+	k.gauge(key(channel), in)
+}
+
+// gauge updates goneko_irc_channel_joined, for our own channels only (a
+// JOIN for anything else, e.g. forced by the server, isn't worth a series).
+func (k *channelKeeper) gauge(c string, in bool) {
+	for _, ch := range k.irc.cfg.Channels {
+		if key(ch) == c {
+			v := 0.0
+			if in {
+				v = 1
+			}
+			metrics.IRCChannelJoined.WithLabelValues(c).Set(v)
+			return
+		}
+	}
 }
 
 // kicked records a kick and returns how long to wait before rejoining:
@@ -98,6 +123,7 @@ func (k *channelKeeper) kicked(channel string) time.Duration {
 	defer k.mu.Unlock()
 	c := key(channel)
 	k.in[c] = false
+	k.gauge(c, false)
 	s := k.kick[c]
 	now := time.Now()
 	if s.delay == 0 || now.Sub(s.last) > k.irc.kickMemory {

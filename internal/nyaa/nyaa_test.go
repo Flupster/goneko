@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"goneko/internal/metrics"
 	"goneko/internal/testfixture"
 )
 
@@ -197,8 +199,10 @@ func TestFetchList(t *testing.T) {
 
 	c := NewClient(zerolog.Nop(), "v1.2.3")
 	c.BaseURL = srv.URL
+	ok := testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("200"))
 	rs, err := c.FetchList(context.Background(), 3)
 	require.NoError(t, err)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("200"))-ok)
 
 	assert.Len(t, rs, 3)
 	assert.Equal(t, "/?p=3", gotPath)
@@ -213,6 +217,27 @@ func TestFetchList_NonOK(t *testing.T) {
 
 	c := NewClient(zerolog.Nop(), "test")
 	c.BaseURL = srv.URL
+	limited := testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("429"))
 	_, err := c.FetchList(context.Background(), 0)
 	assert.ErrorContains(t, err, "429")
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("429"))-limited)
+}
+
+func TestFetchList_NoResponse(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close() // nothing listening
+
+	c := NewClient(zerolog.Nop(), "test")
+	c.BaseURL = srv.URL
+	failed := testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("error"))
+	_, err := c.FetchList(context.Background(), 0)
+	assert.Error(t, err)
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.NyaaResponses.WithLabelValues("error"))-failed)
+}
+
+func TestReleaseKind(t *testing.T) {
+	assert.Equal(t, KindTrusted, Release{Trusted: true}.Kind())
+	assert.Equal(t, KindRemake, Release{Remake: true}.Kind())
+	assert.Equal(t, KindBatch, Release{Batch: true}.Kind())
+	assert.Equal(t, KindNormal, Release{}.Kind())
 }

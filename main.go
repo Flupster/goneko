@@ -28,6 +28,7 @@ import (
 	"goneko/internal/announce"
 	"goneko/internal/api"
 	"goneko/internal/health"
+	"goneko/internal/metrics"
 	"goneko/internal/nyaa"
 	"goneko/internal/store"
 )
@@ -104,6 +105,7 @@ func main() {
 	}
 	log := newLogger(level)
 	log.Info().Str("component", "main").Str("version", fullVersion()).Msg("starting goneko")
+	metrics.SetBuildInfo(fullVersion())
 
 	if err := run(log, *apiAddr); err != nil {
 		log.Error().Str("component", "main").Err(err).Msg("fatal")
@@ -169,6 +171,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 		return fmt.Errorf("IRC_PORT %q is not a valid port", ircCfg.Port)
 	}
 	bot := announce.NewIRC(ircCfg, log.With().Str("component", "irc").Logger())
+	metrics.RegisterIRC(bot.Connected, bot.QueueLen)
 	// ircDone is closed once the IRC client has quit.
 	ircDone := make(chan struct{})
 	go func() {
@@ -201,7 +204,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 	monitor.Check(ctx)
 	go monitor.Run(ctx)
 
-	// HTTP API
+	// HTTP: /api/health and /metrics
 	if apiAddr != "" {
 		apiLog := log.With().Str("component", "api").Logger()
 		srv := &http.Server{
@@ -241,6 +244,7 @@ func run(log zerolog.Logger, apiAddr string) error {
 type releaseStore interface {
 	IsEmpty(ctx context.Context) (bool, error)
 	Upsert(ctx context.Context, r nyaa.Release) (isNew bool, err error)
+	Count(ctx context.Context) (int64, error)
 }
 
 // releaseAnnouncer is what the scraper needs to announce (*announce.Announcer).
@@ -291,24 +295,31 @@ func (s *scraper) loop(ctx context.Context, client pageFetcher) {
 // for the health check.
 func (s *scraper) scrape(ctx context.Context, client pageFetcher) {
 	s.log.Info().Msg("scraping nyaa list")
+	start := time.Now()
 	releases, err := client.FetchList(ctx, 0)
 	if err != nil {
 		if ctx.Err() != nil {
 			return // shutting down
 		}
+		metrics.Scrapes.WithLabelValues("error").Inc()
 		s.log.Error().Err(err).Msg("scrape failed")
 		s.record(err)
 		return
 	}
+	metrics.ScrapeDuration.Observe(time.Since(start).Seconds())
 	if len(releases) == 0 {
 		// The front page always lists ~75 releases, so an empty parse means
 		// nyaa sent something else (an error or block page) or its layout
 		// changed and the parser no longer matches.
+		metrics.Scrapes.WithLabelValues("empty").Inc()
 		err := errors.New("nyaa page had no releases: blocked, or the page layout changed?")
 		s.log.Warn().Msg(err.Error())
 		s.record(err)
 		return
 	}
+	metrics.Scrapes.WithLabelValues("ok").Inc()
+	metrics.LastScrapeSuccess.SetToCurrentTime()
+	metrics.ScrapeReleases.Set(float64(len(releases)))
 	s.record(nil)
 	s.process(ctx, releases)
 }
@@ -351,9 +362,10 @@ func (s *scraper) health(context.Context) error {
 func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 	announce := true
 	empty, err := s.db.IsEmpty(ctx)
+	wasEmpty := err == nil && empty
 	if err != nil {
 		s.log.Error().Err(err).Msg("couldn't check whether the database is empty, announcing as normal")
-	} else if empty && len(releases) > 0 {
+	} else if wasEmpty && len(releases) > 0 {
 		if s.announceOnEmptyDB {
 			s.log.Warn().Int("releases", len(releases)).
 				Msg("database is empty: announcing every release on the page (ANNOUNCE_ON_EMPTY_DB=true)")
@@ -377,9 +389,15 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 			continue
 		}
 		newCount++
+		metrics.NewReleases.WithLabelValues(r.Category, r.Kind()).Inc()
 		if !announce {
 			s.log.Debug().Int64("id", r.ID).Str("title", r.Title).Msg("new release saved without announcing")
 			continue
+		}
+		// A first page's releases are hours old: that's not how long we
+		// took to see them.
+		if !wasEmpty && !r.PubDate.IsZero() {
+			metrics.DetectDelay.Observe(time.Since(r.PubDate).Seconds())
 		}
 		s.log.Info().Int64("id", r.ID).Str("title", r.Title).Msg("new release")
 		if err := s.ann.Release(r); err != nil {
@@ -387,6 +405,15 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 			continue
 		}
 		announced++
+	}
+	if !wasEmpty && len(releases) > 0 && newCount == len(releases) {
+		// Nothing on the page was already stored, so more than a page of
+		// releases came out since the last scrape and some were never seen.
+		metrics.PagesAllNew.Inc()
+		s.log.Warn().Int("new", newCount).Msg("every release on the page was new: releases since the last scrape were probably missed")
+	}
+	if n, err := s.db.Count(ctx); err == nil {
+		metrics.ReleasesStored.Set(float64(n))
 	}
 	s.log.Info().Int("count", len(releases)).Int("new", newCount).Int("announced", announced).
 		Msg("finished processing nyaa list")

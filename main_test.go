@@ -10,9 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"goneko/internal/metrics"
 	"goneko/internal/nyaa"
 )
 
@@ -39,6 +43,8 @@ func (f *fakeDB) Upsert(_ context.Context, r nyaa.Release) (bool, error) {
 	f.ids[r.ID] = true
 	return isNew, nil
 }
+
+func (f *fakeDB) Count(context.Context) (int64, error) { return int64(len(f.ids)), nil }
 
 // fakeAnnouncer records what would have gone to IRC.
 type fakeAnnouncer struct{ ids []int64 }
@@ -213,4 +219,62 @@ func TestRunHealthcheck_Unreachable(t *testing.T) {
 	out.Reset()
 	assert.Equal(t, 1, runHealthcheck(addr, &out))
 	assert.Contains(t, out.String(), "GET http://"+addr+"/api/health")
+}
+
+func TestScrape_Metrics(t *testing.T) {
+	scrapes := func(result string) float64 { return testutil.ToFloat64(metrics.Scrapes.WithLabelValues(result)) }
+	ok, failed, empty := scrapes("ok"), scrapes("error"), scrapes("empty")
+	newTrusted := testutil.ToFloat64(metrics.NewReleases.WithLabelValues("Anime - Raw", "trusted"))
+
+	s, _, _ := newHealthScraper()
+	ctx := context.Background()
+	s.scrape(ctx, &fakeFetcher{err: errors.New("status 429")})
+	s.scrape(ctx, &fakeFetcher{releases: nil})
+	s.scrape(ctx, &fakeFetcher{releases: []nyaa.Release{
+		{ID: 2, Category: "Anime - Raw", Trusted: true, PubDate: time.Now().Add(-time.Minute)},
+		{ID: 1, Category: "Anime - Raw", Trusted: true},
+	}})
+
+	assert.Equal(t, 1.0, scrapes("ok")-ok)
+	assert.Equal(t, 1.0, scrapes("error")-failed)
+	assert.Equal(t, 1.0, scrapes("empty")-empty)
+	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.ScrapeReleases))
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.NewReleases.WithLabelValues("Anime - Raw", "trusted"))-newTrusted,
+		"release 1 was already stored")
+	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.ReleasesStored))
+	assert.InDelta(t, float64(time.Now().Unix()), testutil.ToFloat64(metrics.LastScrapeSuccess), 5)
+}
+
+func TestProcess_CountsPagesWhereEverythingIsNew(t *testing.T) {
+	allNew := func() float64 { return testutil.ToFloat64(metrics.PagesAllNew) }
+	before := allNew()
+
+	s, _, logs := newTestScraper(newFakeDB(1), false)
+	s.process(context.Background(), page(2, 3))
+	assert.Equal(t, 1.0, allNew()-before, "nothing on the page was stored: releases were probably missed")
+	assert.Contains(t, logs.String(), "probably missed")
+
+	s.process(context.Background(), page(3, 4))
+	assert.Equal(t, 1.0, allNew()-before, "release 3 overlaps with the last page")
+
+	s, _, _ = newTestScraper(newFakeDB(), true)
+	s.process(context.Background(), page(1, 2))
+	assert.Equal(t, 1.0, allNew()-before, "an empty database isn't a gap")
+}
+
+func TestProcess_DetectDelaySkipsAnEmptyDatabase(t *testing.T) {
+	var m dto.Metric
+	count := func() uint64 {
+		require.NoError(t, metrics.DetectDelay.Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	before := count()
+	old := []nyaa.Release{{ID: 1, PubDate: time.Now().Add(-5 * time.Hour)}}
+
+	s, _, _ := newTestScraper(newFakeDB(), true)
+	s.process(context.Background(), old)
+	assert.Equal(t, before, count(), "a first page isn't a detection delay")
+
+	s.process(context.Background(), []nyaa.Release{{ID: 2, PubDate: time.Now().Add(-20 * time.Second)}})
+	assert.Equal(t, before+1, count())
 }

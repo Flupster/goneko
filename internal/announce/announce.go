@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"goneko/internal/metrics"
 	"goneko/internal/nyaa"
 )
 
@@ -55,16 +56,11 @@ func (a *Announcer) Release(r nyaa.Release) error {
 	return err
 }
 
-// tag is the single tag autobrr's pattern allows. A nyaa row only ever has
-// one of these (they're its row colour), so this just picks it.
+// tag is the single tag autobrr's pattern allows: the release's kind, or
+// nothing for a normal one.
 func tag(r nyaa.Release) string {
-	switch {
-	case r.Trusted:
-		return "trusted"
-	case r.Remake:
-		return "remake"
-	case r.Batch:
-		return "batch"
+	if k := r.Kind(); k != nyaa.KindNormal {
+		return k
 	}
 	return ""
 }
@@ -79,6 +75,7 @@ func (a *Announcer) nyaa(r nyaa.Release) error {
 	// so those are never sent.
 	f, ok := ParseAnnounce(msg)
 	if !ok || strings.ContainsAny(msg, "\r\n") {
+		metrics.AnnounceRejected.Inc()
 		return fmt.Errorf("release %d: announcement doesn't match autobrr's nyaa pattern, not sending: %q", r.ID, msg)
 	}
 
@@ -97,6 +94,7 @@ func (a *Announcer) nyaa(r nyaa.Release) error {
 		}
 	}
 	if len(wrong) > 0 {
+		metrics.AnnounceMisparsed.Inc()
 		slices.Sort(wrong)
 		a.Log.Warn().Int64("id", r.ID).Strs("fields", wrong).Str("autobrr_category", f["category"]).
 			Str("autobrr_release", f["releaseName"]).Msg("autobrr will misread this announcement")

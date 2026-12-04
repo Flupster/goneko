@@ -14,6 +14,8 @@ import (
 	"github.com/ergochat/irc-go/ircmsg"
 	"github.com/rs/zerolog"
 	"golang.org/x/time/rate"
+
+	"goneko/internal/metrics"
 )
 
 const (
@@ -38,7 +40,10 @@ type IRCConfig struct {
 	Channels []string
 }
 
-type outgoing struct{ target, message string }
+type outgoing struct {
+	target, message string
+	queued          time.Time // for the send-delay metric
+}
 
 // IRC is a Sender backed by a live IRC connection.
 type IRC struct {
@@ -109,6 +114,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		}
 	})
 	conn.AddConnectCallback(func(ircmsg.Message) {
+		metrics.IRCConnects.Inc()
 		i.downSince.Store(0)
 		log.Info().Str("nick", conn.CurrentNick()).Strs("channels", cfg.Channels).Msg("irc connected")
 		// Identify straight away when we got our nick, before NickServ's
@@ -123,6 +129,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 	// after the one above so we IDENTIFY first and get auto-voice on join.
 	i.channels.register()
 	conn.AddDisconnectCallback(func(ircmsg.Message) {
+		metrics.IRCDisconnects.Inc()
 		i.downSince.CompareAndSwap(0, time.Now().UnixNano())
 		log.Warn().Msg("irc disconnected")
 	})
@@ -147,6 +154,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 			if len(m.Params) > 2 {
 				reason = m.Params[len(m.Params)-1]
 			}
+			metrics.IRCRefused.WithLabelValues(m.Command).Inc()
 			log.Warn().Str("code", m.Command).Str("target", target).Str("reason", reason).Msg(msg)
 		}
 	}
@@ -190,11 +198,18 @@ func (i *IRC) DisconnectedFor() time.Duration {
 	return time.Since(time.Unix(0, since))
 }
 
+// Connected reports whether the IRC connection is up.
+func (i *IRC) Connected() bool { return i.conn.Connected() }
+
+// QueueLen is how many messages are waiting to be sent.
+func (i *IRC) QueueLen() int { return len(i.queue) }
+
 // Say queues a message; it's sent by the rate-limited send loop.
 func (i *IRC) Say(target, message string) {
 	select {
-	case i.queue <- outgoing{target, message}:
+	case i.queue <- outgoing{target, message, time.Now()}:
 	default:
+		metrics.IRCDropped.WithLabelValues("queue_full").Inc()
 		i.log.Warn().Str("target", target).Msg("irc send queue full, dropping message")
 	}
 }
@@ -282,8 +297,13 @@ func (i *IRC) deliver(ctx context.Context, limiter *rate.Limiter, msg outgoing) 
 		}
 		if err != nil {
 			// Not something a retry fixes (e.g. a line too long to send).
+			metrics.IRCDropped.WithLabelValues("send_error").Inc()
 			i.log.Error().Err(err).Str("target", msg.target).Msg("send message")
-		} else if held {
+			return true
+		}
+		metrics.IRCSent.WithLabelValues(msg.target).Inc()
+		metrics.IRCSendDelay.Observe(time.Since(msg.queued).Seconds())
+		if held {
 			i.log.Info().Str("target", msg.target).Msg("irc reconnected, sending held messages")
 		}
 		return true
@@ -308,6 +328,7 @@ func (i *IRC) flush(limiter *rate.Limiter, pending *outgoing) {
 	i.log.Info().Int("queued", len(msgs)).Msg("sending queued messages before quitting")
 	for n, msg := range msgs {
 		if !i.conn.Connected() || !i.deliver(ctx, limiter, msg) {
+			metrics.IRCDropped.WithLabelValues("shutdown").Add(float64(len(msgs) - n))
 			i.log.Warn().Int("dropped", len(msgs)-n).Msg("couldn't send every queued message before quitting")
 			return
 		}
@@ -334,6 +355,7 @@ func (i *IRC) recoverNickLoop(ctx context.Context) {
 			return
 		}
 		if i.conn.CurrentNick() == i.cfg.Nick {
+			metrics.IRCNickRecoveries.WithLabelValues("ok").Inc()
 			i.log.Info().Str("nick", i.cfg.Nick).Msg("nick recovered")
 			// We joined our channels before we were identified, so ChanServ
 			// never gave us our access modes (e.g. auto-voice). Anope only
@@ -345,6 +367,7 @@ func (i *IRC) recoverNickLoop(ctx context.Context) {
 			wait = i.nickCheckInterval
 			continue
 		}
+		metrics.IRCNickRecoveries.WithLabelValues("failed").Inc()
 		wait = min(wait*2, i.nickMaxBackoff)
 		i.log.Warn().Dur("retry_in", wait).Msg("nick recovery failed")
 	}

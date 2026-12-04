@@ -1,4 +1,5 @@
-// Package api serves goneko's HTTP endpoints: the health report.
+// Package api serves goneko's HTTP endpoints: the health report and the
+// Prometheus metrics.
 package api
 
 import (
@@ -7,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/render"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"goneko/internal/health"
 )
@@ -25,6 +27,7 @@ func (s *Server) Handler() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.StripSlashes) // /api/health/ == /api/health
 	r.Get("/api/health", s.health)
+	r.Handle("/metrics", promhttp.Handler())
 	return r
 }
 

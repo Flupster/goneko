@@ -37,6 +37,9 @@ twice.
 - **Health checks.** It warns in the log when scraping keeps failing (or
   nyaa's page stops parsing), IRC stays down, or Mongo stops answering, and
   the Docker container turns unhealthy (see [Health](#health)).
+- **Prometheus metrics** at `/metrics`: scraping, new releases, how fast
+  they're picked up, IRC delivery, Mongo latency and health (see
+  [Metrics](#metrics)).
 - **Single static binary**, or Docker.
 
 ## Running it
@@ -79,8 +82,8 @@ scripts/build.sh                 # Linux, macOS and Windows binaries in dist/
 
 - `--debug`: verbose logging, including every IRC line in and out
   (passwords masked)
-- `--api-addr`: HTTP address for `/api/health`, default `:9050`; empty
-  disables it (and with it the Docker healthcheck)
+- `--api-addr`: HTTP address for `/api/health` and `/metrics`, default
+  `:9050`; empty disables both (and with them the Docker healthcheck)
 - `--version`: print the version (it's also logged on startup)
 - `--healthcheck`: ask the running bot's `/api/health` (at `--api-addr`)
   whether it's healthy; exits 0 if so. The Docker image's `HEALTHCHECK` uses
@@ -126,6 +129,63 @@ checks in a row. It assumes the default `--api-addr` (`:9050`); if you change
 that, override the healthcheck too. Docker doesn't restart unhealthy
 containers by itself: point your monitoring (or something like autoheal) at
 it.
+
+## Metrics
+
+`GET /metrics` serves Prometheus metrics on the same address as
+`/api/health`. Point Prometheus at it:
+
+```yaml
+scrape_configs:
+  - job_name: goneko
+    static_configs:
+      - targets: ["localhost:9050"]
+```
+
+| Metric | Type | What it tracks |
+|---|---|---|
+| `goneko_build_info{version,goversion}` | gauge | Always 1; the running version |
+| `goneko_scrapes_total{result}` | counter | Scrapes by result: `ok`, `error`, `empty` (blocked, or the layout changed) |
+| `goneko_scrape_duration_seconds` | histogram | Fetching and parsing the nyaa page |
+| `goneko_last_successful_scrape_timestamp_seconds` | gauge | When the last good scrape happened |
+| `goneko_scrape_releases` | gauge | Releases on the page in the last good scrape (normally 75) |
+| `goneko_nyaa_responses_total{code}` | counter | nyaa responses by HTTP status (`error` when there was no response) |
+| `goneko_releases_new_total{category,kind}` | counter | New releases by nyaa category and kind (`trusted`, `remake`, `batch`, `normal`) |
+| `goneko_release_detect_delay_seconds` | histogram | From a release's publish time on nyaa to goneko seeing it |
+| `goneko_scrape_pages_all_new_total` | counter | Scrapes where every release was new, so some in between were probably missed |
+| `goneko_releases_stored` | gauge | Releases in MongoDB |
+| `goneko_announcements_rejected_total` | counter | Releases not announced because the line wouldn't match autobrr's pattern |
+| `goneko_announcements_misparsed_total` | counter | Announcements sent that autobrr will split wrongly |
+| `goneko_irc_connected` | gauge | 1 while connected to IRC |
+| `goneko_irc_connects_total`, `goneko_irc_disconnects_total` | counter | Connections made and lost |
+| `goneko_irc_messages_sent_total{target}` | counter | Messages sent, by channel |
+| `goneko_irc_messages_dropped_total{reason}` | counter | Messages never sent: `queue_full`, `send_error`, `shutdown` |
+| `goneko_irc_queue_length` | gauge | Messages waiting to be sent |
+| `goneko_irc_send_delay_seconds` | histogram | Time from queueing a message to sending it (rate limit, reconnects) |
+| `goneko_irc_channel_joined{channel}` | gauge | 1 while the bot is in the channel |
+| `goneko_irc_kicks_total{channel}` | counter | Kicks |
+| `goneko_irc_refused_total{code}` | counter | Messages or joins the server refused, by numeric |
+| `goneko_irc_nick_recoveries_total{result}` | counter | Nick recovery attempts: `ok`, `failed` |
+| `goneko_mongo_operation_duration_seconds{op}` | histogram | MongoDB latency by operation |
+| `goneko_mongo_errors_total{op}` | counter | Failed MongoDB operations |
+| `goneko_healthy` | gauge | 1 when every health check passes (what `/api/health` reports) |
+| `goneko_health_check_ok{check}` | gauge | Each health check: `scrape`, `irc`, `mongo` |
+
+The standard Go runtime (`go_*`) and process (`process_*`) metrics are
+served too.
+
+Some useful queries:
+
+```promql
+# New releases per hour
+sum(increase(goneko_releases_new_total[1h]))
+# 95th percentile of how long after publishing a release is seen
+histogram_quantile(0.95, sum by (le) (rate(goneko_release_detect_delay_seconds_bucket[1h])))
+# Share of scrapes failing
+sum(rate(goneko_scrapes_total{result!="ok"}[15m])) / sum(rate(goneko_scrapes_total[15m]))
+# Announcements lost
+sum(increase(goneko_irc_messages_dropped_total[1d]))
+```
 
 ## Development
 
@@ -195,7 +255,8 @@ main.go                 startup, config, scrape loop
 internal/nyaa           nyaa.si scraper and HTML parser
 internal/store          MongoDB storage
 internal/announce       announcement format, IRC client, nick recovery
-internal/api            HTTP server (/api/health)
+internal/api            HTTP server (/api/health, /metrics)
+internal/metrics        Prometheus metrics
 dev/irc                 local Rizon-like IRC network for development
 scripts/                dev-test.sh, build.sh
 .github/workflows       CI and releases
