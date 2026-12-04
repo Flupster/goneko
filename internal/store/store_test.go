@@ -62,44 +62,11 @@ func TestUpsertReportsNewOnce(t *testing.T) {
 	assert.True(t, got.PubDate.Equal(r.PubDate), "pubDate = %v, want %v", got.PubDate, r.PubDate)
 }
 
-func TestGetMissing(t *testing.T) {
-	s := testStore(t)
-	got, err := s.Get(context.Background(), 404)
-	require.NoError(t, err)
-	assert.Nil(t, got)
-}
-
-func TestLatestOrderAndLimit(t *testing.T) {
-	s := testStore(t)
-	ctx := context.Background()
-	for _, id := range []int64{5, 9, 7, 1, 3} {
-		_, err := s.Upsert(ctx, nyaa.Release{ID: id})
-		require.NoError(t, err)
-	}
-
-	got, err := s.Latest(ctx, 3)
-	require.NoError(t, err)
-	var ids []int64
-	for _, r := range got {
-		ids = append(ids, r.ID)
-	}
-	assert.Equal(t, []int64{9, 7, 5}, ids)
-}
-
-func TestLatestEmpty(t *testing.T) {
-	s := testStore(t)
-	got, err := s.Latest(context.Background(), 100)
-	require.NoError(t, err)
-	assert.NotNil(t, got, "should be an empty slice so the API returns [] not null")
-	assert.Empty(t, got)
-}
-
 func mustGet(t *testing.T, s *Store, id int64) *nyaa.Release {
 	t.Helper()
-	r, err := s.Get(context.Background(), id)
-	require.NoError(t, err)
-	require.NotNil(t, r, "release %d not found", id)
-	return r
+	var r nyaa.Release
+	require.NoError(t, s.releases.FindOne(context.Background(), bson.M{"id": id}).Decode(&r), "release %d", id)
+	return &r
 }
 
 func TestIsEmpty(t *testing.T) {

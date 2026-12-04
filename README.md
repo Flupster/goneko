@@ -4,8 +4,8 @@
 
 Go bot that watches [nyaa.si](https://nyaa.si) and announces new releases on
 IRC (Rizon `#nyaannounce`) in a format [autobrr](https://autobrr.com) can
-parse. It also stores every release in MongoDB and serves them over a small
-HTTP API.
+parse. It keeps every release it has seen in MongoDB, so nothing is announced
+twice.
 
 ```
 [Anime - English-translated] - [Group] Show - 09 [1080p] - (1.40GiB) - https://nyaa.si/view/2192600/torrent trusted
@@ -37,7 +37,6 @@ HTTP API.
 - **Health checks.** It warns in the log when scraping keeps failing (or
   nyaa's page stops parsing), IRC stays down, or Mongo stops answering, and
   the Docker container turns unhealthy (see [Health](#health)).
-- **HTTP API** with the latest releases and single-release lookups.
 - **Single static binary**, or Docker.
 
 ## Running it
@@ -80,7 +79,8 @@ scripts/build.sh                 # Linux, macOS and Windows binaries in dist/
 
 - `--debug`: verbose logging, including every IRC line in and out
   (passwords masked)
-- `--api-addr`: HTTP API address, default `:9050`; empty disables the API
+- `--api-addr`: HTTP address for `/api/health`, default `:9050`; empty
+  disables it (and with it the Docker healthcheck)
 - `--version`: print the version (it's also logged on startup)
 - `--healthcheck`: ask the running bot's `/api/health` (at `--api-addr`)
   whether it's healthy; exits 0 if so. The Docker image's `HEALTHCHECK` uses
@@ -102,17 +102,7 @@ Read from environment variables or a `.env` file in the working directory
 | `ANNOUNCE_ON_EMPTY_DB` | | `true` to announce everything even when the database is empty (default `false`) |
 | `MONGO_USER`, `MONGO_PASSWORD` | | Credentials for the Mongo container in `docker-compose.yml`; set your own |
 
-## HTTP API
-
-| Endpoint | Returns |
-|---|---|
-| `GET /api/release` | The newest 100 releases, newest first |
-| `GET /api/release/{id}` | One release by its nyaa id |
-| `GET /api/health` | The health report: `200` if healthy, `503` if not |
-
-Errors are JSON: `{"error": "release not found"}`.
-
-### Health
+## Health
 
 Every 30 seconds the bot checks:
 
@@ -205,7 +195,7 @@ main.go                 startup, config, scrape loop
 internal/nyaa           nyaa.si scraper and HTML parser
 internal/store          MongoDB storage
 internal/announce       announcement format, IRC client, nick recovery
-internal/api            HTTP API
+internal/api            HTTP server (/api/health)
 dev/irc                 local Rizon-like IRC network for development
 scripts/                dev-test.sh, build.sh
 .github/workflows       CI and releases
