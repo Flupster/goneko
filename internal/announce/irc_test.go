@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,9 @@ type fakeServerOpts struct {
 	// dropAfterJoin makes the server close the first connection right after
 	// confirming its first JOIN, so the client has to reconnect.
 	dropAfterJoin bool
+	// channelUsers is the user count the server reports to LIST; it grows by
+	// one on every LIST.
+	channelUsers int
 }
 
 // fakeIRCServer accepts clients one at a time (a reconnect is the next
@@ -69,7 +73,7 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 
 		var nick string
 		gotUser, registered := false, false
-		joinsRefused, kicked := 0, false
+		joinsRefused, kicked, users := 0, false, opts.channelUsers
 		// Like a real server, only welcome the client once it has both sent
 		// USER and been given a nick it's allowed to use.
 		maybeWelcome := func() {
@@ -138,6 +142,13 @@ func fakeIRCServer(t *testing.T, opts fakeServerOpts) (host, port string, lines 
 				}
 				if opts.dropAfterJoin && first {
 					return
+				}
+			case "LIST":
+				if len(fields) > 1 {
+					send(":fake 321 " + nick + " Channel :Users  Name")
+					send(":fake 322 " + nick + " " + fields[1] + " " + strconv.Itoa(users) + " :[+nt] some topic")
+					send(":fake 323 " + nick + " :End of /LIST")
+					users++
 				}
 			case "PING":
 				send(":fake PONG fake " + fields[1])
@@ -786,4 +797,40 @@ func TestIRC_JoinsImmediatelyOnConnect(t *testing.T) {
 	got := joins(t, ctx, lines, 2)
 	assert.Equal(t, "JOIN #nyaannounce", got[0].text)
 	assert.Equal(t, "JOIN #subsplease", got[1].text)
+}
+
+func TestIRC_TracksChannelSize(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{channelUsers: 41})
+	var logs syncBuffer
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "NekoNeko", Channels: []string{"#NyaAnnounce"}},
+		zerolog.New(&logs))
+	irc.channelSizeInterval = 150 * time.Millisecond
+	users := func() float64 { return testutil.ToFloat64(metrics.IRCChannelUsers.WithLabelValues("#nyaannounce")) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// Checked straight after joining...
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"users":41`) },
+		5*time.Second, 10*time.Millisecond)
+	assert.Contains(t, logs.String(), `"level":"info","channel":"#NyaAnnounce","users":41,"message":"channel size"`)
+	// ...then every channelSizeInterval, logging the change.
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"users":42,"change":1`) },
+		5*time.Second, 10*time.Millisecond)
+	assert.GreaterOrEqual(t, users(), 42.0)
+}
+
+func TestChannelKeeper_SizeOnlyForOurChannels(t *testing.T) {
+	// Its own channel name: the metrics are global, and other tests' clients
+	// report #nyaannounce.
+	irc := newChannelTestIRC("localhost", "6667", "#SizeTest")
+	irc.channels.sized("#elsewhere", 10)
+	irc.channels.sized("#sizetest", 7)
+	assert.Equal(t, 7.0, testutil.ToFloat64(metrics.IRCChannelUsers.WithLabelValues("#sizetest")))
+	assert.NotContains(t, irc.channels.size, "#elsewhere")
+
+	irc.channels.set("#SizeTest", false)
+	assert.False(t, metrics.IRCChannelUsers.DeleteLabelValues("#sizetest"),
+		"no size while we're out of the channel: the series should already be gone")
 }

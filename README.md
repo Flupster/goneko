@@ -163,6 +163,7 @@ scrape_configs:
 | `goneko_irc_queue_length` | gauge | Messages waiting to be sent |
 | `goneko_irc_send_delay_seconds` | histogram | Time from queueing a message to sending it (rate limit, reconnects) |
 | `goneko_irc_channel_joined{channel}` | gauge | 1 while the bot is in the channel |
+| `goneko_irc_channel_users{channel}` | gauge | Users in the channel, checked on join and every 5 minutes (also logged as `"channel size"`) |
 | `goneko_irc_kicks_total{channel}` | counter | Kicks |
 | `goneko_irc_refused_total{code}` | counter | Messages or joins the server refused, by numeric |
 | `goneko_irc_nick_recoveries_total{result}` | counter | Nick recovery attempts: `ok`, `failed` |
@@ -183,6 +184,8 @@ sum(increase(goneko_releases_new_total[1h]))
 histogram_quantile(0.95, sum by (le) (rate(goneko_release_detect_delay_seconds_bucket[1h])))
 # Share of scrapes failing
 sum(rate(goneko_scrapes_total{result!="ok"}[15m])) / sum(rate(goneko_scrapes_total[15m]))
+# Audience growth over a week
+delta(goneko_irc_channel_users[7d])
 # Announcements lost
 sum(increase(goneko_irc_messages_dropped_total[1d]))
 ```

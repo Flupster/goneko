@@ -67,6 +67,7 @@ type IRC struct {
 	kickRejoinDelay      time.Duration // wait after a kick before rejoining
 	kickMaxDelay         time.Duration // longest wait, after repeated kicks
 	kickMemory           time.Duration // kicks further apart than this start over
+	channelSizeInterval  time.Duration // how often to check (and log) each channel's user count
 
 	// Sending; shortened in tests.
 	reconnectPoll time.Duration // how often a held message checks whether we're back
@@ -97,6 +98,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		kickRejoinDelay:      5 * time.Second,
 		kickMaxDelay:         5 * time.Minute,
 		kickMemory:           10 * time.Minute,
+		channelSizeInterval:  5 * time.Minute,
 
 		reconnectPoll: time.Second,
 		// main waits FlushTimeout+3s for Run to return; together they stay
