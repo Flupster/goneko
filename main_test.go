@@ -319,3 +319,54 @@ func (c *countingDB) Count(ctx context.Context) (int64, error) {
 	}
 	return c.fakeDB.Count(ctx)
 }
+
+func TestProcess_EmptyDatabaseIsntNewReleases(t *testing.T) {
+	newNormal := func() float64 {
+		return testutil.ToFloat64(metrics.NewReleases.WithLabelValues("Anime - Raw", "normal"))
+	}
+	before := newNormal()
+	rs := func(ids ...int64) []nyaa.Release {
+		var out []nyaa.Release
+		for _, id := range ids {
+			out = append(out, nyaa.Release{ID: id, Category: "Anime - Raw"})
+		}
+		return out
+	}
+
+	s, _, _ := newTestScraper(newFakeDB(), false)
+	s.process(context.Background(), rs(2, 1))
+	assert.Equal(t, before, newNormal(), "a first page is just releases we hadn't stored")
+
+	s.process(context.Background(), rs(3, 2))
+	assert.Equal(t, before+1, newNormal())
+}
+
+func TestScrape_DurationIncludesFailures(t *testing.T) {
+	var m dto.Metric
+	count := func() uint64 {
+		require.NoError(t, metrics.ScrapeDuration.Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	before := count()
+	s, _, _ := newHealthScraper()
+	s.scrape(context.Background(), &fakeFetcher{err: errors.New("timeout")})
+	assert.Equal(t, before+1, count())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.scrape(ctx, &fakeFetcher{err: context.Canceled})
+	assert.Equal(t, before+1, count(), "not when shutting down")
+}
+
+func TestProcess_DetectDelayIsNeverNegative(t *testing.T) {
+	var m dto.Metric
+	sum := func() float64 {
+		require.NoError(t, metrics.DetectDelay.Write(&m))
+		return m.GetHistogram().GetSampleSum()
+	}
+	before := sum()
+	s, _, _ := newTestScraper(newFakeDB(1), false)
+	// Our clock behind nyaa's: published "in the future".
+	s.process(context.Background(), []nyaa.Release{{ID: 2, PubDate: time.Now().Add(time.Minute)}})
+	assert.Equal(t, before, sum())
+}

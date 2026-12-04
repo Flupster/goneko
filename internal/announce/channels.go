@@ -25,7 +25,10 @@ type channelKeeper struct {
 	wait map[string]time.Time // channel -> don't rejoin before this (after a kick)
 	kick map[string]kickState // channel -> recent kicks, for backoff
 	size map[string]int       // channel -> users at the last LIST, for logging the change
-	wake chan struct{}        // nudges the loop to check now
+	// LIST retries after the server refused it (263), this round of checks.
+	listRetries  int
+	retryPending bool          // a retry is already scheduled
+	wake         chan struct{} // nudges the loop to check now
 }
 
 type kickState struct {
@@ -94,11 +97,25 @@ func (k *channelKeeper) register() {
 		}
 		k.sized(m.Params[1], users)
 	})
+	// RPL_TRYAGAIN (263): <me> <command> :<text>. plexus refuses every LIST,
+	// even for one channel, for pace_wait after anyone's full LIST.
+	conn.AddCallback("263", func(m ircmsg.Message) {
+		if len(m.Params) > 1 && strings.EqualFold(m.Params[1], "LIST") {
+			k.listRefused()
+		}
+	})
+	// While disconnected we're in no channel, and their sizes are unknown.
+	conn.AddDisconnectCallback(func(ircmsg.Message) {
+		for _, ch := range k.irc.cfg.Channels {
+			k.gauge(key(ch), false)
+		}
+	})
 	conn.AddConnectCallback(func(ircmsg.Message) {
 		// A new connection: we're in nothing until the server (or ZNC) says
 		// otherwise.
 		k.mu.Lock()
 		clear(k.in)
+		k.listRetries = 0
 		k.mu.Unlock()
 		for _, ch := range k.irc.cfg.Channels {
 			k.gauge(key(ch), false)
@@ -214,6 +231,9 @@ func (k *channelKeeper) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sizes.C:
+			k.mu.Lock()
+			k.listRetries = 0 // a new round
+			k.mu.Unlock()
 			k.listSizes()
 			continue
 		case <-t.C:
@@ -248,6 +268,39 @@ func (k *channelKeeper) listSize(channel string) {
 	if err := k.irc.conn.Send("LIST", channel); err != nil {
 		k.irc.log.Debug().Err(err).Str("channel", channel).Msg("list channel")
 	}
+}
+
+// maxListRetries is how many times a refused LIST is retried (every
+// listRetryDelay) before waiting for the next round of checks.
+const maxListRetries = 3
+
+// listRefused retries the size checks shortly after the server refuses a
+// LIST. Without this, a refusal would leave the channel's size stale until
+// the next round.
+func (k *channelKeeper) listRefused() {
+	metrics.IRCRefused.WithLabelValues("263").Inc()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.retryPending {
+		return // one retry covers every channel
+	}
+	if k.listRetries >= maxListRetries {
+		if k.listRetries == maxListRetries {
+			k.listRetries++ // say so once per round
+			k.irc.log.Warn().Int("retries", maxListRetries).Dur("next_check", k.irc.channelSizeInterval).
+				Msg("server keeps refusing LIST, channel sizes are stale until the next check")
+		}
+		return
+	}
+	k.listRetries++
+	k.retryPending = true
+	k.irc.log.Debug().Dur("retry_in", k.irc.listRetryDelay).Msg("server refused LIST (busy), retrying")
+	time.AfterFunc(k.irc.listRetryDelay, func() {
+		k.mu.Lock()
+		k.retryPending = false
+		k.mu.Unlock()
+		k.listSizes()
+	})
 }
 
 // sized records a channel's user count from a LIST reply, for our own

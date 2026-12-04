@@ -317,16 +317,16 @@ func (s *scraper) scrape(ctx context.Context, client pageFetcher) {
 	s.log.Info().Msg("scraping nyaa list")
 	start := time.Now()
 	releases, err := client.FetchList(ctx, 0)
+	if err != nil && ctx.Err() != nil {
+		return // shutting down
+	}
+	metrics.ScrapeDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
-		if ctx.Err() != nil {
-			return // shutting down
-		}
 		metrics.Scrapes.WithLabelValues("error").Inc()
 		s.log.Error().Err(err).Msg("scrape failed")
 		s.record(err)
 		return
 	}
-	metrics.ScrapeDuration.Observe(time.Since(start).Seconds())
 	if len(releases) == 0 {
 		// The front page always lists ~75 releases, so an empty parse means
 		// nyaa sent something else (an error or block page) or its layout
@@ -413,7 +413,9 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 		if s.counted {
 			metrics.ReleasesStored.Inc()
 		}
-		metrics.NewReleases.WithLabelValues(r.Category, r.Kind()).Inc()
+		if !wasEmpty { // a first page isn't new releases, just ones we hadn't stored
+			metrics.NewReleases.WithLabelValues(r.Category, r.Kind()).Inc()
+		}
 		if !announce {
 			s.log.Debug().Int64("id", r.ID).Str("title", r.Title).Msg("new release saved without announcing")
 			continue
@@ -421,7 +423,8 @@ func (s *scraper) process(ctx context.Context, releases []nyaa.Release) {
 		// A first page's releases are hours old: that's not how long we
 		// took to see them.
 		if !wasEmpty && !r.PubDate.IsZero() {
-			metrics.DetectDelay.Observe(time.Since(r.PubDate).Seconds())
+			// Clamped: our clock running behind nyaa's would make it negative.
+			metrics.DetectDelay.Observe(max(0, time.Since(r.PubDate).Seconds()))
 		}
 		s.log.Info().Int64("id", r.ID).Str("title", r.Title).Msg("new release")
 		if err := s.ann.Release(r); err != nil {

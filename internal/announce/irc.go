@@ -68,6 +68,7 @@ type IRC struct {
 	kickMaxDelay         time.Duration // longest wait, after repeated kicks
 	kickMemory           time.Duration // kicks further apart than this start over
 	channelSizeInterval  time.Duration // how often to check (and log) each channel's user count
+	listRetryDelay       time.Duration // wait before retrying a LIST the server refused
 
 	// Sending; shortened in tests.
 	reconnectPoll time.Duration // how often a held message checks whether we're back
@@ -99,6 +100,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		kickMaxDelay:         5 * time.Minute,
 		kickMemory:           10 * time.Minute,
 		channelSizeInterval:  5 * time.Minute,
+		listRetryDelay:       15 * time.Second, // Rizon's pace_wait is about 10s
 
 		reconnectPoll: time.Second,
 		// main waits FlushTimeout+3s for Run to return; together they stay
