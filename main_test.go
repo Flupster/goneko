@@ -278,3 +278,44 @@ func TestProcess_DetectDelaySkipsAnEmptyDatabase(t *testing.T) {
 	s.process(context.Background(), []nyaa.Release{{ID: 2, PubDate: time.Now().Add(-20 * time.Second)}})
 	assert.Equal(t, before+1, count())
 }
+
+func TestReleasesStored_CountsOnceThenAddsNewReleases(t *testing.T) {
+	db := &countingDB{fakeDB: newFakeDB(1, 2, 3)}
+	s, _, _ := newTestScraper(db, false)
+
+	s.countStored(context.Background())
+	assert.Equal(t, 3.0, testutil.ToFloat64(metrics.ReleasesStored))
+
+	s.process(context.Background(), page(3, 4, 5))
+	s.process(context.Background(), page(5, 6))
+	assert.Equal(t, 6.0, testutil.ToFloat64(metrics.ReleasesStored))
+	assert.Equal(t, 1, db.counts, "the collection is only counted once")
+}
+
+func TestReleasesStored_RetriesAFailedCount(t *testing.T) {
+	db := &countingDB{fakeDB: newFakeDB(1), err: errors.New("mongo down")}
+	s, _, logs := newTestScraper(db, false)
+
+	s.countStored(context.Background())
+	assert.False(t, s.counted)
+	assert.Contains(t, logs.String(), "couldn't count stored releases")
+
+	db.err = nil
+	s.process(context.Background(), page(1, 2))
+	assert.Equal(t, 2.0, testutil.ToFloat64(metrics.ReleasesStored), "counted (1) before the page, then +1")
+}
+
+// countingDB counts Count calls, and can fail them.
+type countingDB struct {
+	*fakeDB
+	counts int
+	err    error
+}
+
+func (c *countingDB) Count(ctx context.Context) (int64, error) {
+	c.counts++
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.fakeDB.Count(ctx)
+}

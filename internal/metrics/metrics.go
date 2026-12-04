@@ -62,7 +62,7 @@ var (
 	})
 	ReleasesStored = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: ns, Name: "releases_stored",
-		Help: "Releases in MongoDB (estimated count, updated after each scrape).",
+		Help: "Releases in MongoDB: the collection's size at startup, plus one for each new release since.",
 	})
 
 	// Announcing
