@@ -529,6 +529,39 @@ func TestIRC_ShutdownGivesUpOnBacklogAfterFlushTimeout(t *testing.T) {
 	assert.Contains(t, logs.String(), `"dropped":3`)
 }
 
+func TestIRC_DisconnectedFor(t *testing.T) {
+	host, port, _ := fakeIRCServer(t, fakeServerOpts{})
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
+
+	time.Sleep(10 * time.Millisecond)
+	assert.Greater(t, irc.DisconnectedFor(), time.Duration(0), "down from startup until the first connect")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+	require.Eventually(t, func() bool { return irc.DisconnectedFor() == 0 }, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestIRC_DisconnectedFor_CountsFromTheDrop(t *testing.T) {
+	host, port, lines := fakeIRCServer(t, fakeServerOpts{dropAfterJoin: true})
+	irc := NewIRC(IRCConfig{Host: host, Port: port, Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
+	irc.conn.ReconnectFreq = time.Hour // stay down after the drop
+
+	// Start well after NewIRC, so a count from startup would be obvious.
+	const startDelay = 300 * time.Millisecond
+	time.Sleep(startDelay)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go irc.Run(ctx)
+
+	// We JOIN once connected; the server then drops us.
+	collect(t, ctx, lines, func(ls []line) bool {
+		return len(ls) > 0 && ls[len(ls)-1].text == "JOIN #nyaannounce"
+	})
+	require.Eventually(t, func() bool { return irc.DisconnectedFor() > 0 }, 5*time.Second, 5*time.Millisecond)
+	assert.Less(t, irc.DisconnectedFor(), startDelay, "counts from the drop, not from startup")
+}
+
 func TestIRCSay_DropsWhenQueueFull(t *testing.T) {
 	irc := NewIRC(IRCConfig{Host: "localhost", Port: "6667", Nick: "neko", Channels: []string{"#nyaannounce"}}, zerolog.Nop())
 	for range sendQueueSize + 10 {

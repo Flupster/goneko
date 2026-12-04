@@ -61,6 +61,9 @@ func (s *Store) ensureIndexes(ctx context.Context) {
 
 func (s *Store) Close(ctx context.Context) error { return s.client.Disconnect(ctx) }
 
+// Ping checks that Mongo is reachable (for the health check).
+func (s *Store) Ping(ctx context.Context) error { return s.client.Ping(ctx, nil) }
+
 // Upsert inserts or updates a release and reports whether it was new.
 func (s *Store) Upsert(ctx context.Context, r nyaa.Release) (bool, error) {
 	now := time.Now().UTC()

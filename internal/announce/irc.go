@@ -47,6 +47,9 @@ type IRC struct {
 	log      zerolog.Logger
 	queue    chan outgoing
 	quitting atomic.Bool // set once we've sent QUIT, so the server's ERROR reply isn't logged as a failure
+	// When we last lost (or hadn't yet made) the connection, as UnixNano; 0
+	// while connected. For the health check, see DisconnectedFor.
+	downSince atomic.Int64
 
 	// Nick recovery timing; shortened in tests.
 	nickCheckInterval time.Duration // how often to check we still have our nick
@@ -96,6 +99,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		flushTimeout: FlushTimeout,
 	}
 	i.channels = newChannelKeeper(i)
+	i.downSince.Store(time.Now().UnixNano())
 
 	// ircevent updates CurrentNick before our callbacks run, so a NICK whose
 	// new value matches it is our own nick changing.
@@ -105,6 +109,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 		}
 	})
 	conn.AddConnectCallback(func(ircmsg.Message) {
+		i.downSince.Store(0)
 		log.Info().Str("nick", conn.CurrentNick()).Strs("channels", cfg.Channels).Msg("irc connected")
 		// Identify straight away when we got our nick, before NickServ's
 		// protection renames us to a Guest nick. (If we didn't get it, nick
@@ -118,6 +123,7 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 	// after the one above so we IDENTIFY first and get auto-voice on join.
 	i.channels.register()
 	conn.AddDisconnectCallback(func(ircmsg.Message) {
+		i.downSince.CompareAndSwap(0, time.Now().UnixNano())
 		log.Warn().Msg("irc disconnected")
 	})
 	// Surface NickServ and ChanServ replies so nick recovery and our
@@ -173,6 +179,16 @@ func NewIRC(cfg IRCConfig, log zerolog.Logger) *IRC {
 // FlushTimeout is how long shutdown keeps sending queued messages before it
 // quits IRC and drops the rest.
 const FlushTimeout = 5 * time.Second
+
+// DisconnectedFor is how long the bot has been without an IRC connection
+// (counting from startup before the first one), or 0 while connected.
+func (i *IRC) DisconnectedFor() time.Duration {
+	since := i.downSince.Load()
+	if since == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, since))
+}
 
 // Say queues a message; it's sent by the rate-limited send loop.
 func (i *IRC) Say(target, message string) {
