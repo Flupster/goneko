@@ -5,21 +5,51 @@
 # - a GitHub Release with binaries for Linux, macOS and Windows, SHA256SUMS
 #   and a changelog (GoReleaser, see .goreleaser.yaml)
 # - a Docker image for linux/amd64 + linux/arm64 on ghcr.io/flupster/goneko,
-#   tagged with the version, major.minor, and latest
+#   tagged with the version, major.minor, and latest (the last two not for
+#   pre-releases like v1.2.0-rc1)
+#
+# Order: verify -> (draft release, image) -> publish. The release stays a
+# draft until the image is pushed, so its notes never point at an image that
+# doesn't exist. If a job fails, fix it and re-run the workflow.
 name: Release
 
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write # create the GitHub Release
-  packages: write # push to ghcr.io
+# Each job asks for what it needs.
+permissions: {}
+
+# Never run two releases for the same tag at once.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Tag is on main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # main is protected and only takes commits that passed CI, so a tag on
+      # main is a tag on tested code. A tag anywhere else is refused.
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; only commits on main can be released."
+            exit 1
+          fi
+
   release:
     name: GitHub Release
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the (draft) GitHub Release
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,8 +68,11 @@ jobs:
 
   image:
     name: Docker image
-    needs: release
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -48,14 +81,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # {{major}}.{{minor}} and latest skip pre-releases: v1.2.0-rc1 is
+      # pushed only as 1.2.0-rc1.
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/flupster/goneko
+          flavor: latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
       - uses: docker/build-push-action@v7
         with:
           context: .
@@ -66,3 +101,15 @@ jobs:
           build-args: VERSION=${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish:
+    name: Publish release
+    needs: [release, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # take the release out of draft
+    steps:
+      - name: Publish the draft
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
