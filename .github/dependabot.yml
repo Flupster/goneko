@@ -10,6 +10,13 @@ updates:
     groups:
       go-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # A module inside golang.org/x/crypto with no version tags of its own,
+      # only pseudo-versions. Dependabot tries x/crypto's tags on it
+      # (v0.59.0, ...), which don't exist for it, and fails the whole job.
+      # Update it by hand now and then:
+      #   go get golang.org/x/crypto/x509roots/fallback@latest
+      - dependency-name: golang.org/x/crypto/x509roots/fallback
 
   - package-ecosystem: github-actions
     directory: /
